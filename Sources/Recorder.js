@@ -104,7 +104,7 @@
                     // The player can temporarily have no decoded frame while switching quality.
                 }
             }
-            if (!video.isConnected || performance.now() - state.lastUpdate > 5000) {
+            if (!video.isConnected || (!document.hidden && performance.now() - state.lastUpdate > 5000)) {
                 setExpanded(false);
                 bridge.postMessage({event: 'previewStalled'}).catch(() => {});
                 return;
@@ -121,6 +121,25 @@
         if (expanded) expanded.lastTime = -1;
         return true;
     }
+
+    function resumeAfterBackground() {
+        if (expanded) {
+            expanded.lastUpdate = performance.now();
+            expanded.lastTime = -1;
+        }
+        const video = expanded?.video || playingVideo();
+        if (video?.isConnected && video.paused && !video.ended && video.readyState >= 2) {
+            video.play().catch(() => {});
+        }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (expanded) {
+            expanded.lastUpdate = performance.now();
+            expanded.lastTime = -1;
+        }
+        if (!document.hidden) resumeAfterBackground();
+    });
 
     function audioElement(video) {
         const playing = el => {
@@ -423,6 +442,7 @@
         start,
         setExpanded,
         rotate,
+        resumeAfterBackground,
         audioReady() {
             const video = playingVideo();
             return !!(video && audioElement(video));

@@ -20,6 +20,8 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        UIBackgroundModes:
+          - audio
         NSPhotoLibraryAddUsageDescription: "将你选择的录制视频保存到相册。"
     settings:
       base:

@@ -112,7 +112,16 @@ struct RoomScreen: View {
             if session.webView.url == nil { session.open(name) }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background { session.recording.stop(in: session.webView) }
+            if phase == .background {
+                session.recording.stop(in: session.webView)
+            } else if phase == .active {
+                try? AVAudioSession.sharedInstance().setActive(true)
+                if session.failure != nil {
+                    session.open(name)
+                } else {
+                    session.resumeAfterBackground()
+                }
+            }
         }
     }
 }
@@ -210,6 +219,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     override init() {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
+        configuration.allowsBackgroundMediaPlayback = true
         configuration.preferences.isElementFullscreenEnabled = true
         recording.install(on: configuration.userContentController)
         webView = WKWebView(frame: .zero, configuration: configuration)
@@ -359,6 +369,11 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
 
     func rotate() {
         webView.evaluateJavaScript("window.roomRecorder?.rotate()", in: nil, in: .defaultClient, completionHandler: nil)
+    }
+
+    func resumeAfterBackground() {
+        webView.evaluateJavaScript("window.roomRecorder?.resumeAfterBackground()", in: nil, in: .defaultClient,
+                                   completionHandler: nil)
     }
 
     func fullScreen() {

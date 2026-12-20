@@ -1,4 +1,5 @@
 import AVKit
+import Photos
 import SwiftUI
 import WebKit
 
@@ -13,27 +14,55 @@ struct ClipPreview: View {
     let clip: RecordedClip
     @Environment(\.dismiss) private var dismiss
     @State private var player = AVPlayer()
+    @State private var savingToPhotos = false
+    @State private var savedToPhotos = false
+    @State private var saveError: String?
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 20) {
-                VideoPlayer(player: player)
+                if savedToPhotos {
+                    Spacer()
+                    Label("已保存到相册", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Spacer()
+                } else {
+                    VideoPlayer(player: player)
+                }
                 Text("\(clip.dimensions) · \(clip.audioStatus)")
                     .font(.subheadline.monospacedDigit())
-                Text("已保存到「文件」中的 Room Viewer / Recordings")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                ShareLink(item: clip.url) {
-                    Label("分享或另存为", systemImage: "square.and.arrow.up")
+                if !savedToPhotos {
+                    Text("当前保存在「文件」的 Room Viewer / Recordings 中。保存到相册后，录像会移到相册。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                    if let saveError {
+                        Text(saveError).font(.footnote).foregroundStyle(.red).padding(.horizontal)
+                    }
+                    HStack(spacing: 24) {
+                        Button {
+                            Task { await saveToPhotos() }
+                        } label: {
+                            Label(savingToPhotos ? "正在保存" : "保存到相册", systemImage: "photo.badge.plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        ShareLink(item: clip.url) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    .disabled(savingToPhotos)
                 }
-                .padding(.bottom)
             }
+            .padding(.bottom)
             .navigationTitle("录制预览")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                Button("完成") { dismiss() }
+                Button("完成") { dismiss() }.disabled(savingToPhotos)
             }
+            .interactiveDismissDisabled(savingToPhotos)
             .onAppear {
+                guard !savedToPhotos, !savingToPhotos else { return }
                 let audio = AVAudioSession.sharedInstance()
                 try? audio.setCategory(.playback, mode: .moviePlayback)
                 try? audio.setActive(true)
@@ -43,6 +72,33 @@ struct ClipPreview: View {
                 player.play()
             }
             .onDisappear { player.pause() }
+        }
+    }
+
+    @MainActor
+    private func saveToPhotos() async {
+        guard !savingToPhotos, !savedToPhotos else { return }
+        savingToPhotos = true
+        defer { savingToPhotos = false }
+        saveError = nil
+        player.pause()
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            saveError = "请在系统设置中允许添加照片。录像已保留在「文件」中。"
+            return
+        }
+        player.replaceCurrentItem(with: nil)
+        let url = clip.url
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let options = PHAssetResourceCreationOptions()
+                options.shouldMoveFile = true
+                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: options)
+            }
+            savedToPhotos = true
+        } catch {
+            saveError = "未能保存到相册，原文件已保留。\(error.localizedDescription)"
+            player.replaceCurrentItem(with: AVPlayerItem(url: url))
         }
     }
 }

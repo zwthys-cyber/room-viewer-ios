@@ -16,14 +16,15 @@ targets:
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryAddUsageDescription: "将你选择的录制视频保存到相册。"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.roomviewer.iuuzz
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Room Viewer
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        MARKETING_VERSION: "1.5"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "1.6"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "5.0"
   RoomViewerTests:
     type: bundle.unit-test

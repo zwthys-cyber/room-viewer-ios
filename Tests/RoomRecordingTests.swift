@@ -54,7 +54,10 @@ final class RoomRecordingTests: XCTestCase {
             oscillator.connect(output);
             oscillator.start();
             audio.srcObject = output.stream;
-            await Promise.all([ac.resume(), video.play(), audio.play()]);
+            await Promise.race([
+                Promise.all([ac.resume(), video.play(), audio.play()]),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('Media startup timed out')), 12000))
+            ]);
             return true;
             """, arguments: [:], in: nil, contentWorld: .page)
         try await Task.sleep(nanoseconds: 600_000_000)

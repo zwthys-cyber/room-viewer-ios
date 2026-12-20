@@ -63,7 +63,9 @@ final class AppSoundCapture {
         queue.sync { accepting = false }
         if ownsCapture {
             ownsCapture = false
-            try? await RPScreenRecorder.shared().stopCapture()
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                RPScreenRecorder.shared().stopCapture { _ in continuation.resume() }
+            }
         }
         if writer.status == .writing {
             input.markAsFinished()

@@ -46,8 +46,6 @@ struct RoomScreen: View {
                 if !session.expanded {
                     RecordingControls(recording: session.recording, webView: session.webView,
                                       loading: session.loading || session.selecting, target: $session.target)
-                }
-                if !session.expanded {
                     HStack {
                         Button(session.selecting ? "取消选择" : "最高画质") {
                             session.toggleQualitySelection()

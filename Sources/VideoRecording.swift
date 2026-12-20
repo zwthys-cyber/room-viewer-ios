@@ -219,7 +219,12 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                 return
             }
             let size = try await video.load(.naturalSize)
-            let audioStatus = await ClipAudio.signalDescription(in: asset)
+            let audioStatus: String
+            if capture != nil && combined == nil {
+                audioStatus = "App 内录未成功，可改用播放器原声"
+            } else {
+                audioStatus = await ClipAudio.signalDescription(in: asset)
+            }
             let directory = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let destination = directory.appendingPathComponent(file.lastPathComponent)

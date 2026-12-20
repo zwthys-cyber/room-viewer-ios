@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 struct SavedRoom: Codable, Identifiable, Hashable {
@@ -71,7 +72,7 @@ final class RoomStore: ObservableObject {
     }
 }
 
-enum RoomLiveStatus: Equatable {
+enum RoomLiveStatus: Equatable, Sendable {
     case live
     case privateShow
     case offline

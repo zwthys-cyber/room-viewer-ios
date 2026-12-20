@@ -3,7 +3,9 @@
 // streams, so MSE audio packets are collected and forwarded to the native
 // recorder as an audio-only fragmented MP4. Web Audio remains as a fallback.
 (() => {
-    if (location.protocol !== 'https:' || !/(^|\.)stripchat\.com$/.test(location.hostname)) return;
+    const siteHost = location.hostname;
+    const fixture = location.protocol === 'about:' || (location.protocol === 'https:' && !siteHost);
+    if (!fixture && (location.protocol !== 'https:' || !/(^|\.)stripchat\.com$/.test(siteHost))) return;
     if (window.__roomViewerAudioBridge) return;
     window.__roomViewerAudioBridge = true;
 

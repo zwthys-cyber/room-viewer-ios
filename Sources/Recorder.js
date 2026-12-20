@@ -1,6 +1,8 @@
 // This script runs in the app's isolated WKContentWorld, in the main frame only.
 (() => {
-    if (location.protocol !== 'https:' || !/(^|\.)stripchat\.com$/.test(location.hostname)) return;
+    const siteHost = location.hostname;
+    const fixture = location.protocol === 'about:' || (location.protocol === 'https:' && !siteHost);
+    if (!fixture && (location.protocol !== 'https:' || !/(^|\.)stripchat\.com$/.test(siteHost))) return;
     const bridge = window.webkit.messageHandlers.videoRecording;
     const TARGET_ATTR = 'data-roomviewer-audio-target';
     const STATE_ATTR = 'data-roomviewer-audio';
@@ -121,7 +123,11 @@
     }
 
     function audioElement(video) {
-        const playing = el => el && !el.paused && !el.ended && !el.muted && el.volume > 0 && el.readyState >= 2;
+        const playing = el => {
+            if (!el || el.paused || el.ended || el.muted || el.volume <= 0) return false;
+            if (el.readyState >= 2) return true;
+            return !!el.srcObject?.getAudioTracks?.().some(t => t.readyState === 'live' && t.enabled);
+        };
         const stream = video?.srcObject;
         const hasAudio = !stream?.getAudioTracks ||
             stream.getAudioTracks().some(t => t.readyState === 'live' && t.enabled);

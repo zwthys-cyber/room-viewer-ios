@@ -5,6 +5,10 @@
     const TARGET_ATTR = 'data-roomviewer-audio-target';
     const STATE_ATTR = 'data-roomviewer-audio';
     const BUS_ATTR = 'data-roomviewer-audio-bus';
+    const MSE_TARGET_ATTR = 'data-roomviewer-mse-target';
+    const MSE_STATE_ATTR = 'data-roomviewer-mse-state';
+    const MSE_START_ATTR = 'data-roomviewer-mse-start';
+    const MSE_DONE_ATTR = 'data-roomviewer-mse-done';
     let current = null;
     let expanded = null;
     let quarterTurns = 0;
@@ -178,12 +182,12 @@
         return release;
     }
 
-    async function addPlayerAudio(media, stream, id) {
+    function tryDirectAudio(media, stream) {
         const input = media.srcObject?.getAudioTracks?.().find(t => t.readyState === 'live' && t.enabled);
         if (input) {
             // Only the clone belongs to this recording. The player retains the original.
             stream.addTrack(input.clone());
-            return;
+            return true;
         }
         if (typeof media.captureStream === 'function') {
             let captured = null;
@@ -193,10 +197,60 @@
                 captured.getTracks().filter(t => t !== track).forEach(t => t.stop());
                 if (track) {
                     stream.addTrack(track);
-                    return;
+                    return true;
                 }
             }
         }
+        return false;
+    }
+
+    function waitForStateAttribute(attribute, id, timeout) {
+        return new Promise(resolve => {
+            const deadline = performance.now() + timeout;
+            function check() {
+                const value = document.documentElement.getAttribute(attribute) || '';
+                if (value === id) {
+                    resolve('done');
+                    return;
+                }
+                const sep = value.indexOf('|');
+                if (sep > 0 && value.slice(0, sep) === id) {
+                    resolve(value.slice(sep + 1));
+                    return;
+                }
+                if (performance.now() >= deadline) {
+                    resolve('');
+                    return;
+                }
+                setTimeout(check, 50);
+            }
+            check();
+        });
+    }
+
+    async function prepareMSEAudio(video, id) {
+        video.setAttribute(MSE_TARGET_ATTR, id);
+        const state = await waitForStateAttribute(MSE_STATE_ATTR, id, 2000);
+        if (state !== 'ready' && state !== 'streaming') {
+            video.removeAttribute(MSE_TARGET_ATTR);
+            return null;
+        }
+        return {
+            start(t0) {
+                document.documentElement.setAttribute(MSE_START_ATTR, id + '|' + String(t0));
+            },
+            stop() {
+                video.removeAttribute(MSE_TARGET_ATTR);
+                return waitForStateAttribute(MSE_DONE_ATTR, id, 2500);
+            },
+            cancel() {
+                video.removeAttribute(MSE_TARGET_ATTR);
+            }
+        };
+    }
+
+    async function addPlayerAudio(media, stream, id) {
+        if (tryDirectAudio(media, stream)) return;
         // The page-world bridge owns the AudioContext so WebKit lets it run
         // after a real player gesture instead of suspending an isolated world.
         return addBridgeAudio(media, stream, id);
@@ -208,7 +262,6 @@
         if (!video) return '请先在直播间内播放视频，再开始录制。';
         if (Math.min(video.videoWidth, video.videoHeight) < target) return '请等待播放器切换到目标分辨率。';
         const audio = includeAudio ? audioElement(video) : null;
-        if (includeAudio && !audio) return '请先打开直播声音，或选择「静音」。';
         if (!window.MediaRecorder?.isTypeSupported('video/mp4') ||
             !HTMLCanvasElement.prototype.captureStream) return '当前设备不支持视频录制。';
 
@@ -226,6 +279,7 @@
         let stream;
         let recorder;
         let disconnectAudio;
+        let mseAudio = null;
         let cancelled = false;
         current = {id, preparing: true, stop() { cancelled = true; }};
         function releaseTracks() {
@@ -235,10 +289,20 @@
         try {
             paintFrame(context, video, quarterTurns);
             stream = canvas.captureStream(60);
-            if (audio) {
-                disconnectAudio = await addPlayerAudio(audio, stream, id);
+            if (includeAudio) {
+                if (!(audio && tryDirectAudio(audio, stream))) {
+                    mseAudio = await prepareMSEAudio(video, id);
+                    if (!mseAudio) {
+                        if (!audio) throw new Error('请先打开直播声音，或选择「静音」。');
+                        disconnectAudio = await addBridgeAudio(audio, stream, id);
+                    }
+                }
             }
-            if (cancelled || !video.isConnected || video.paused ||
+            if (cancelled) {
+                mseAudio?.cancel();
+                throw new Error('已取消录制。');
+            }
+            if (!video.isConnected || video.paused ||
                 sourceWidth !== video.videoWidth || sourceHeight !== video.videoHeight) {
                 throw new Error('播放器画面已变化，请等播放稳定后重试。');
             }
@@ -250,6 +314,7 @@
             recorder = new MediaRecorder(stream, options);
         } catch (error) {
             current = null;
+            mseAudio?.cancel();
             releaseTracks();
             if (error.name === 'SecurityError') return '播放器禁止读取此媒体。';
             if (error.message) return error.message;
@@ -323,17 +388,23 @@
         };
         recorder.onstop = async () => {
             cleanup();
+            await mseAudio?.stop();
             await pending;
             current = null;
             await bridge.postMessage({id, event: failed ? 'failed' : 'finished'}).catch(() => {});
         };
         try {
+            paintFrame(context, video, quarterTurns);
+            const startTime = video.currentTime;
+            lastDraw = startTime;
+            mseAudio?.start(startTime);
             frameID = requestAnimationFrame(draw);
             recorder.start(1000);
             current = {id, stop, video};
             return '';
         } catch {
             current = null;
+            mseAudio?.cancel();
             cleanup();
             return '当前播放器不支持此录制方式。';
         }

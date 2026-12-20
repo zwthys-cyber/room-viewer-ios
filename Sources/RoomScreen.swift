@@ -205,6 +205,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     @Published var selecting = false
     @Published var target = 0
     private var selectionTask: Task<Void, Never>?
+    private var qualityTask: Task<Void, Never>?
 
     override init() {
         let configuration = WKWebViewConfiguration()
@@ -234,6 +235,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
 
     func stop() {
         cancelSelection()
+        cancelQualitySelection()
         webView.stopLoading()
         webView.pauseAllMediaPlayback(completionHandler: nil)
     }
@@ -243,11 +245,13 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         recording.interrupted()
         target = 0
         cancelSelection()
+        cancelQualitySelection()
         loading = true
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loading = false
+        autoSelectHighest()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -263,6 +267,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         setExpanded(false)
         recording.interrupted()
         cancelSelection()
+        cancelQualitySelection()
         loading = false
         failure = error.localizedDescription
     }
@@ -271,6 +276,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         setExpanded(false)
         recording.interrupted()
         cancelSelection()
+        cancelQualitySelection()
         failure = "播放器已停止，请重新加载。"
     }
 
@@ -281,32 +287,68 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         notice = ""
     }
 
+    private func cancelQualitySelection() {
+        qualityTask?.cancel()
+        qualityTask = nil
+    }
+
+    private func autoSelectHighest() {
+        cancelQualitySelection()
+        qualityTask = Task { [weak self] in
+            for _ in 0..<120 {
+                guard !Task.isCancelled else { return }
+                guard let self else { return }
+                if self.loading || self.selecting || self.expanded ||
+                    self.recording.phase != .idle || self.target > 0 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                let result = try? await self.webView.evaluateJavaScript(
+                    Self.selectHighest, in: nil, contentWorld: .defaultClient
+                )
+                guard !Task.isCancelled else { return }
+                if let label = result as? String {
+                    let height = Int(label.prefix(while: { $0.isNumber })) ?? 0
+                    self.target = height
+                    self.notice = "已自动切换到最高画质 \(label)"
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
     func toggleQualitySelection() {
         if selecting {
             cancelSelection()
             return
         }
+        cancelQualitySelection()
         selecting = true
         target = 0
-        notice = "请在 20 秒内打开播放器的画质菜单，保持列表展开。"
-        selectionTask = Task {
+        notice = "正在选择最高画质…"
+        selectionTask = Task { [weak self] in
             for _ in 0..<40 {
-                guard !Task.isCancelled else { return }
-                let result = try? await webView.evaluateJavaScript(
+                guard !Task.isCancelled, let self else { return }
+                if self.recording.phase != .idle || self.expanded {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    continue
+                }
+                let result = try? await self.webView.evaluateJavaScript(
                     Self.selectHighest, in: nil, contentWorld: .defaultClient
                 )
                 guard !Task.isCancelled else { return }
                 if let label = result as? String {
-                    selecting = false
-                    target = Int(label.prefix(while: { $0.isNumber })) ?? 0
-                    notice = "已请求 \(label)"
+                    self.selecting = false
+                    self.target = Int(label.prefix(while: { $0.isNumber })) ?? 0
+                    self.notice = "已请求 \(label)"
                     return
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            guard !Task.isCancelled else { return }
-            selecting = false
-            notice = "未识别到画质列表，请在播放器内手动选择最高档。"
+            guard !Task.isCancelled, let self else { return }
+            self.selecting = false
+            self.notice = "未识别到画质列表，请在播放器内手动选择最高档。"
         }
     }
 
@@ -333,33 +375,86 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
-    // Only interact with visible resolution options in one menu on the official site.
+    // Select the highest resolution in the official site's player menu.
     private static let selectHighest = #"""
     (() => {
         if (!/(^|\.)stripchat\.com$/.test(location.hostname) || location.protocol !== 'https:') return null;
+        const parse = node => {
+            const raw = (node.getAttribute('data-resolution') || node.innerText ||
+                node.getAttribute('aria-label') || '').trim();
+            const match = /(\d{3,4})\s*p(?:\s*(\d{1,3}))?/i.exec(raw);
+            if (!match) return null;
+            const height = Number(match[1]);
+            if (height < 144 || height > 4320) return null;
+            return {height, fps: Number(match[2] || 0), label: match[0].replace(/\s+/g, '').replace(/P/, 'p')};
+        };
+        const disabled = node => !!node.closest('[hidden], [inert], [disabled], [aria-disabled="true"], [aria-hidden="true"]');
+        const shown = node => {
+            if (disabled(node)) return false;
+            const rect = node.getBoundingClientRect();
+            if (!rect.width || !rect.height) return false;
+            const style = getComputedStyle(node);
+            if (style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
+            const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+            return !!hit && (node.contains(hit) || hit.contains(node));
+        };
+
+        // Current player renders its quality list in a dedicated tooltip.
+        const tooltipNodes = [...document.querySelectorAll(
+            '.player-resolution-tooltip__button--resolution, .player-resolution-tooltip [data-resolution], [data-resolution]'
+        )];
+        const options = [];
+        for (const node of tooltipNodes) {
+            if (disabled(node)) continue;
+            const rect = node.getBoundingClientRect();
+            if (!rect.width || !rect.height) continue;
+            const parsed = parse(node);
+            if (parsed) options.push({node, ...parsed});
+        }
+        if (options.length) {
+            options.sort((a, b) => b.height - a.height || b.fps - a.fps);
+            const best = options[0];
+            const active = /--active\b/.test(best.node.className) ||
+                best.node.getAttribute('aria-checked') === 'true' ||
+                best.node.getAttribute('aria-selected') === 'true';
+            if (!active) {
+                best.node.click();
+            } else {
+                const trigger = document.querySelector('.player-resolution');
+                if (trigger && document.querySelector('.player-resolution-tooltip')) trigger.click();
+            }
+            return best.label;
+        }
+
+        // Older layouts: a visible resolution option in one menu.
         const groups = new Map();
         const nodes = document.querySelectorAll(
             'button, [role="option"], [role="radio"], [role="menuitemradio"], [role="menuitem"], li, [data-quality]'
         );
         for (const node of nodes) {
-            const label = (node.innerText || node.getAttribute('aria-label') || '').trim();
-            const match = /^(\d{3,4})p(?:\s*(\d{2,3})(?:\s*fps)?)?(?:\s+(?:HD|FHD|UHD))?$/i.exec(label);
-            if (!match || node.closest('a, form, [hidden], [inert], [disabled], [aria-disabled="true"], [aria-hidden="true"]')) continue;
-            const rect = node.getBoundingClientRect();
-            const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
-            if (!rect.width || !rect.height || !hit || !node.contains(hit)) continue;
+            if (!shown(node)) continue;
+            const parsed = parse(node);
+            if (!parsed) continue;
             const menu = node.closest('[role="menu"], [role="listbox"], [role="radiogroup"], ul, ol') || node.parentElement;
             if (!menu) continue;
             if (!groups.has(menu)) groups.set(menu, []);
-            groups.get(menu).push({node, label, height: Number(match[1]), fps: Number(match[2] || 0)});
+            groups.get(menu).push({node, ...parsed});
         }
         const menus = [...groups.values()].filter(items => new Set(items.map(item => item.height)).size >= 2);
-        if (menus.length !== 1) return null;
-        const [best] = menus[0].sort((a, b) => b.height - a.height || b.fps - a.fps);
-        if (best.node.getAttribute('aria-checked') !== 'true' && best.node.getAttribute('aria-selected') !== 'true') {
-            best.node.click();
+        if (menus.length === 1) {
+            const [best] = menus[0].sort((a, b) => b.height - a.height || b.fps - a.fps);
+            if (best.node.getAttribute('aria-checked') !== 'true' && best.node.getAttribute('aria-selected') !== 'true') {
+                best.node.click();
+            }
+            return best.label;
         }
-        return best.label;
+
+        // Open the current player's quality tooltip for the next attempt.
+        if (document.querySelector('.player-resolution-tooltip')) return null;
+        const trigger = [...document.querySelectorAll('.player-resolution, [title="Quality"], [title="画质"]')]
+            .find(node => !disabled(node));
+        if (trigger) trigger.click();
+        return null;
     })()
     """#
 }

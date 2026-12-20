@@ -113,6 +113,8 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     var onPreviewStalled: (() -> Void)?
     private var handle: FileHandle?
     private var temporaryURL: URL?
+    private var audioHandle: FileHandle?
+    private var audioURL: URL?
     private var timeout: Task<Void, Never>?
     private var sessionID: String?
     private let world = WKContentWorld.defaultClient
@@ -129,14 +131,20 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     func install(on controller: WKUserContentController) {
         guard let script = Bundle.main.url(forResource: "Recorder", withExtension: "js"),
               let source = try? String(contentsOf: script, encoding: .utf8),
+              let parser = Bundle.main.url(forResource: "MSEAudio", withExtension: "js"),
+              let parserSource = try? String(contentsOf: parser, encoding: .utf8),
               let bridge = Bundle.main.url(forResource: "AudioBridge", withExtension: "js"),
               let bridgeSource = try? String(contentsOf: bridge, encoding: .utf8) else {
             message = "录制组件加载失败。"
             return
         }
         controller.addScriptMessageHandler(self, contentWorld: world, name: "videoRecording")
-        // Web Audio must live in the site's own world to share its user
-        // activation. The recording script stays isolated from the site.
+        controller.addScriptMessageHandler(self, contentWorld: .page, name: "roomAudio")
+        // MSE tracking and Web Audio must live in the site's own world to share
+        // its media pipeline and user activation. The recording script stays
+        // isolated from the site.
+        controller.addUserScript(WKUserScript(source: parserSource, injectionTime: .atDocumentStart,
+                                               forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: bridgeSource, injectionTime: .atDocumentStart,
                                                forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
@@ -199,7 +207,34 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
-        guard message.frameInfo.isMainFrame, let data = message.body as? [String: String] else {
+        guard message.frameInfo.isMainFrame else {
+            replyHandler(nil, "Invalid recording message")
+            return
+        }
+        if message.name == "roomAudio" {
+            guard let data = message.body as? [String: String],
+                  data["event"] == "chunk", let id = data["id"], id == sessionID,
+                  phase != .idle, phase != .saving,
+                  let encoded = data["data"], encoded.count <= 262144,
+                  let bytes = Data(base64Encoded: encoded) else {
+                replyHandler(nil, "Inactive audio recording")
+                return
+            }
+            do {
+                if audioHandle == nil {
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".audio.mp4")
+                    try Data().write(to: url, options: .withoutOverwriting)
+                    audioHandle = try FileHandle(forWritingTo: url)
+                    audioURL = url
+                }
+                try audioHandle?.write(contentsOf: bytes)
+                replyHandler(true, nil)
+            } catch {
+                replyHandler(nil, "Audio write failed")
+            }
+            return
+        }
+        guard let data = message.body as? [String: String] else {
             replyHandler(nil, "Invalid recording message")
             return
         }
@@ -243,11 +278,29 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
         do {
             try handle?.close()
             handle = nil
-            let asset = AVURLAsset(url: file)
-            let signal = await ClipAudio.signal(in: asset)
+            try audioHandle?.close()
+            audioHandle = nil
+            let audio = audioURL
+            audioURL = nil
+            var signal = await ClipAudio.signal(in: AVURLAsset(url: file))
+            var videoURL = file
+            if let audio {
+                if let result = try? await ClipAudio.combine(video: file, sound: audio) {
+                    let candidateSignal = await ClipAudio.signal(in: AVURLAsset(url: result))
+                    if candidateSignal == .audible || (signal == .missing && candidateSignal != .missing) {
+                        videoURL = result
+                        signal = candidateSignal
+                    } else {
+                        try? FileManager.default.removeItem(at: result)
+                    }
+                }
+                try? FileManager.default.removeItem(at: audio)
+            }
+            let asset = AVURLAsset(url: videoURL)
             let tracks = try await asset.loadTracks(withMediaType: .video)
             let duration = try await asset.load(.duration)
             guard let video = tracks.first, duration.seconds > 0, try await asset.load(.isPlayable) else {
+                if videoURL != file { try? FileManager.default.removeItem(at: videoURL) }
                 reset("视频过短或没有可播放的画面。")
                 return
             }
@@ -256,7 +309,8 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
             let directory = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let destination = directory.appendingPathComponent(file.lastPathComponent)
-            try FileManager.default.moveItem(at: file, to: destination)
+            try FileManager.default.moveItem(at: videoURL, to: destination)
+            if videoURL != file { try? FileManager.default.removeItem(at: file) }
             temporaryURL = nil
             reset("")
             preview = RecordedClip(url: destination, dimensions: "\(Int(size.width)) × \(Int(size.height))",
@@ -271,6 +325,10 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
         timeout = nil
         try? handle?.close()
         handle = nil
+        try? audioHandle?.close()
+        audioHandle = nil
+        if let audioURL { try? FileManager.default.removeItem(at: audioURL) }
+        audioURL = nil
         if let temporaryURL { try? FileManager.default.removeItem(at: temporaryURL) }
         temporaryURL = nil
         sessionID = nil

@@ -6,10 +6,12 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: Sources
-        excludes: [Recorder.js, AudioBridge.js]
+        excludes: [Recorder.js, AudioBridge.js, MSEAudio.js]
       - path: Sources/Recorder.js
         buildPhase: resources
       - path: Sources/AudioBridge.js
+        buildPhase: resources
+      - path: Sources/MSEAudio.js
         buildPhase: resources
     info:
       path: Info.plist

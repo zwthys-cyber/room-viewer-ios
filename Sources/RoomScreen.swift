@@ -1,0 +1,219 @@
+import SwiftUI
+import WebKit
+
+struct RoomScreen: View {
+    let name: String
+    let close: () -> Void
+    @StateObject private var session = RoomSession()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let error = session.failure {
+                Spacer()
+                Text(error).foregroundStyle(.secondary).multilineTextAlignment(.center).padding()
+                Button("重新加载") { session.open(name) }
+                    .buttonStyle(.borderedProminent)
+                Spacer()
+            } else {
+                RoomSurface(webView: session.webView)
+                    .overlay(alignment: .top) {
+                        if session.loading { ProgressView().padding() }
+                    }
+                if !session.notice.isEmpty {
+                    Text(session.notice)
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                        .padding(8)
+                }
+                HStack {
+                    Button(session.selecting ? "取消选择" : "最高画质") {
+                        session.toggleQualitySelection()
+                    }
+                    Spacer()
+                    Button { session.fullScreen() } label: {
+                        Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+                .disabled(session.loading)
+                .padding(.horizontal)
+                .frame(minHeight: 48)
+            }
+        }
+        .navigationTitle(name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button { session.stop(); close() } label: {
+                    Label("返回", systemImage: "chevron.left")
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { session.open(name) } label: {
+                    Label("重新加载房间", systemImage: "arrow.clockwise")
+                }
+            }
+        }
+        .onAppear {
+            if session.webView.url == nil { session.open(name) }
+        }
+    }
+}
+
+private struct RoomSurface: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> WKWebView { webView }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
+}
+
+@MainActor
+private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegate {
+    let webView: WKWebView
+    @Published var loading = true
+    @Published var failure: String?
+    @Published var notice = ""
+    @Published var selecting = false
+    private var selectionTask: Task<Void, Never>?
+
+    override init() {
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.preferences.isElementFullscreenEnabled = true
+        webView = WKWebView(frame: .zero, configuration: configuration)
+        super.init()
+        webView.navigationDelegate = self
+        webView.allowsBackForwardNavigationGestures = true
+    }
+
+    func open(_ name: String) {
+        guard let url = URL(string: "https://stripchat.com/\(name)") else { return }
+        cancelSelection()
+        loading = true
+        failure = nil
+        webView.load(URLRequest(url: url))
+    }
+
+    func stop() {
+        cancelSelection()
+        webView.stopLoading()
+        webView.pauseAllMediaPlayback(completionHandler: nil)
+    }
+
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        cancelSelection()
+        loading = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        loading = false
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        showFailure(error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        showFailure(error)
+    }
+
+    private func showFailure(_ error: Error) {
+        guard (error as NSError).code != NSURLErrorCancelled else { return }
+        cancelSelection()
+        loading = false
+        failure = error.localizedDescription
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        cancelSelection()
+        failure = "播放器已停止，请重新加载。"
+    }
+
+    private func cancelSelection() {
+        selectionTask?.cancel()
+        selectionTask = nil
+        selecting = false
+        notice = ""
+    }
+
+    func toggleQualitySelection() {
+        if selecting {
+            cancelSelection()
+            return
+        }
+        selecting = true
+        notice = "请在 20 秒内打开播放器的画质菜单，保持列表展开。"
+        selectionTask = Task {
+            for _ in 0..<40 {
+                guard !Task.isCancelled else { return }
+                let result = try? await webView.evaluateJavaScript(
+                    Self.selectHighest, in: nil, in: .defaultClient
+                )
+                guard !Task.isCancelled else { return }
+                if let label = result as? String {
+                    selecting = false
+                    notice = "已请求 \(label)，请在播放器内确认实际画质。"
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            selecting = false
+            notice = "未识别到画质列表，请在播放器内手动选择最高档。"
+        }
+    }
+
+    func fullScreen() {
+        cancelSelection()
+        webView.evaluateJavaScript(Self.enterFullScreen, in: nil, in: .defaultClient) { [weak self] result in
+            if (try? result.get()) as? Bool != true {
+                self?.notice = "请先播放视频，再点播放器内的全屏按钮。"
+            }
+        }
+    }
+
+    // Only interact with visible resolution options in one menu on the official site.
+    private static let selectHighest = #"""
+    (() => {
+        if (!/(^|\.)stripchat\.com$/.test(location.hostname) || location.protocol !== 'https:') return null;
+        const groups = new Map();
+        const nodes = document.querySelectorAll(
+            'button, [role="option"], [role="radio"], [role="menuitemradio"], [role="menuitem"], li, [data-quality]'
+        );
+        for (const node of nodes) {
+            const label = (node.innerText || node.getAttribute('aria-label') || '').trim();
+            const match = /^(\d{3,4})p(?:\s*(\d{2,3})(?:\s*fps)?)?(?:\s+(?:HD|FHD|UHD))?$/i.exec(label);
+            if (!match || node.closest('a, form, [hidden], [inert], [disabled], [aria-disabled="true"], [aria-hidden="true"]')) continue;
+            const rect = node.getBoundingClientRect();
+            const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+            if (!rect.width || !rect.height || !hit || !node.contains(hit)) continue;
+            const menu = node.closest('[role="menu"], [role="listbox"], [role="radiogroup"], ul, ol') || node.parentElement;
+            if (!menu) continue;
+            if (!groups.has(menu)) groups.set(menu, []);
+            groups.get(menu).push({node, label, height: Number(match[1]), fps: Number(match[2] || 0)});
+        }
+        const menus = [...groups.values()].filter(items => new Set(items.map(item => item.height)).size >= 2);
+        if (menus.length !== 1) return null;
+        const [best] = menus[0].sort((a, b) => b.height - a.height || b.fps - a.fps);
+        if (best.node.getAttribute('aria-checked') !== 'true' && best.node.getAttribute('aria-selected') !== 'true') {
+            best.node.click();
+        }
+        return best.label;
+    })()
+    """#
+
+    private static let enterFullScreen = #"""
+    (() => {
+        if (!/(^|\.)stripchat\.com$/.test(location.hostname) || location.protocol !== 'https:') return false;
+        const videos = [...document.querySelectorAll('video')].filter(video => {
+            const rect = video.getBoundingClientRect();
+            return !video.paused && video.videoWidth && rect.width && rect.height &&
+                rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
+        });
+        const area = video => video.clientWidth * video.clientHeight;
+        const [video] = videos.sort((a, b) => area(b) - area(a));
+        if (!video || !video.webkitSupportsFullscreen || !video.webkitEnterFullscreen) return false;
+        video.webkitEnterFullscreen();
+        return true;
+    })()
+    """#
+}

@@ -5,7 +5,7 @@ import WebKit
 struct RecordedClip: Identifiable {
     let url: URL
     let dimensions: String
-    let hasAudio: Bool
+    let audioStatus: String
     var id: URL { url }
 }
 
@@ -18,7 +18,7 @@ struct ClipPreview: View {
         NavigationStack {
             VStack(spacing: 20) {
                 VideoPlayer(player: player)
-                Text("\(clip.dimensions) · \(clip.hasAudio ? "含音轨" : "无音轨")")
+                Text("\(clip.dimensions) · \(clip.audioStatus)")
                     .font(.subheadline.monospacedDigit())
                 Text("已保存到「文件」中的 Room Viewer / Recordings")
                     .font(.footnote)
@@ -53,6 +53,7 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     private var temporaryURL: URL?
     private var timeout: Task<Void, Never>?
     private var sessionID: String?
+    private var appSound: AppSoundCapture?
     private let world = WKContentWorld.defaultClient
 
     var label: String {
@@ -75,7 +76,7 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                                                forMainFrameOnly: true, in: world))
     }
 
-    func start(in webView: WKWebView, includeAudio: Bool, target: Int) {
+    func start(in webView: WKWebView, includeAudio: Bool, useAppAudio: Bool, target: Int) {
         guard phase == .idle else { return }
         let id = UUID().uuidString
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".mp4")
@@ -91,6 +92,35 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
         temporaryURL = file
         message = ""
         phase = .starting
+        guard includeAudio && useAppAudio else {
+            startVideo(in: webView, id: id, includeAudio: includeAudio, target: target)
+            return
+        }
+        Task {
+            do {
+                let ready = try await webView.evaluateJavaScript(
+                    "window.roomRecorder?.audioReady()", in: nil, contentWorld: world
+                )
+                guard sessionID == id, phase == .starting else { return }
+                guard ready as? Bool == true else {
+                    reset("请先播放视频并打开直播声音。")
+                    return
+                }
+                let capture = try AppSoundCapture(video: file)
+                try await capture.prepare()
+                guard sessionID == id, phase == .starting else {
+                    _ = await capture.finish()
+                    return
+                }
+                appSound = capture
+                startVideo(in: webView, id: id, includeAudio: false, target: target)
+            } catch {
+                if sessionID == id { reset("无法启动 App 内录，可切换到「播放器原声」。") }
+            }
+        }
+    }
+
+    private func startVideo(in webView: WKWebView, id: String, includeAudio: Bool, target: Int) {
         let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio, "target": target]
         webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target)", arguments: arguments,
                                     in: nil, in: world) { [weak self] result in
@@ -100,6 +130,7 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                 return
             }
             if reason.isEmpty {
+                self.appSound?.begin()
                 self.phase = .recording
             } else {
                 self.reset(reason)
@@ -164,10 +195,23 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
 
     private func save() async {
         guard let file = temporaryURL else { return }
+        let capture = appSound
+        appSound = nil
+        let sound = await capture?.finish()
+        defer { withExtendedLifetime(capture) {} }
         do {
             try handle?.close()
             handle = nil
-            let asset = AVURLAsset(url: file)
+            let combined: URL?
+            if let sound {
+                combined = try? await ClipAudio.combine(video: file, sound: sound)
+            } else {
+                combined = nil
+            }
+            defer {
+                if let combined { try? FileManager.default.removeItem(at: combined) }
+            }
+            let asset = AVURLAsset(url: combined ?? file)
             let tracks = try await asset.loadTracks(withMediaType: .video)
             let duration = try await asset.load(.duration)
             guard let video = tracks.first, duration.seconds > 0, try await asset.load(.isPlayable) else {
@@ -175,21 +219,25 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                 return
             }
             let size = try await video.load(.naturalSize)
-            let audio = try await asset.loadTracks(withMediaType: .audio)
+            let audioStatus = await ClipAudio.signalDescription(in: asset)
             let directory = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let destination = directory.appendingPathComponent(file.lastPathComponent)
-            try FileManager.default.moveItem(at: file, to: destination)
-            temporaryURL = nil
+            try FileManager.default.moveItem(at: combined ?? file, to: destination)
+            if combined == nil { temporaryURL = nil }
             reset("")
             preview = RecordedClip(url: destination, dimensions: "\(Int(size.width)) × \(Int(size.height))",
-                                   hasAudio: !audio.isEmpty)
+                                   audioStatus: audioStatus)
         } catch {
             reset("录像保存失败。\(error.localizedDescription)")
         }
     }
 
     private func reset(_ reason: String) {
+        if let capture = appSound {
+            appSound = nil
+            Task { _ = await capture.finish() }
+        }
         timeout?.cancel()
         timeout = nil
         try? handle?.close()

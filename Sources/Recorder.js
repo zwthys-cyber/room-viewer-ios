@@ -3,6 +3,8 @@
     if (location.protocol !== 'https:' || !/(^|\.)stripchat\.com$/.test(location.hostname)) return;
     const bridge = window.webkit.messageHandlers.videoRecording;
     let current = null;
+    let expandedVideo = null;
+    let restoreLayout = null;
     let audioContext;
     const audioSources = new WeakMap();
 
@@ -25,9 +27,46 @@
     }
 
     function playingVideo() {
+        if (expandedVideo?.isConnected && !expandedVideo.paused) return expandedVideo;
         return [...document.querySelectorAll('video')]
             .filter(v => !v.paused && !v.ended && v.readyState >= 2 && v.videoWidth && visibleArea(v))
             .sort((a, b) => visibleArea(b) - visibleArea(a))[0];
+    }
+
+    // Preserve the original inline player and its audio/video tracks during layout changes.
+    function setExpanded(expand) {
+        if (!expand) {
+            restoreLayout?.();
+            return true;
+        }
+        const video = current?.video || playingVideo();
+        if (!video?.isConnected) return false;
+        if (expandedVideo === video) return true;
+        restoreLayout?.();
+        const changes = [];
+        function override(node, styles) {
+            for (const [key, value] of Object.entries(styles)) {
+                const previous = node.style.getPropertyValue(key);
+                const priority = node.style.getPropertyPriority(key);
+                changes.push(() => node.style.setProperty(key, previous, priority));
+                node.style.setProperty(key, value, 'important');
+            }
+        }
+        for (let parent = video.parentElement; parent; parent = parent.parentElement) {
+            override(parent, {transform: 'none', filter: 'none', perspective: 'none',
+                contain: 'none', 'will-change': 'auto', 'clip-path': 'none',
+                overflow: 'visible', 'z-index': '2147483646'});
+        }
+        override(video, {position: 'fixed', inset: '0', margin: '0', width: '100%',
+            height: '100%', 'max-width': 'none', 'max-height': 'none', transform: 'none',
+            'object-fit': 'contain', 'z-index': '2147483647', background: 'black', 'pointer-events': 'none'});
+        expandedVideo = video;
+        restoreLayout = () => {
+            changes.reverse().forEach(restore => restore());
+            expandedVideo = null;
+            restoreLayout = null;
+        };
+        return true;
     }
 
     async function addPlayerAudio(video, stream) {
@@ -108,6 +147,7 @@
         let queuedBytes = 0;
         let failed = false;
         let frameID;
+        let interruptedAt = null;
         let stopping = false;
         function cleanup() {
             clearInterval(watch);
@@ -122,17 +162,19 @@
         function draw() {
             if (stopping) return;
             try {
-                context.drawImage(video, 0, 0, canvas.width, canvas.height);
+                if (video.readyState >= 2) context.drawImage(video, 0, 0, canvas.width, canvas.height);
                 frameID = video.requestVideoFrameCallback(draw);
-            } catch {
-                failed = true;
-                stop();
+            } catch (error) {
+                if (error.name === 'InvalidStateError') frameID = video.requestVideoFrameCallback(draw);
+                else stop();
             }
         }
         const watch = setInterval(() => {
-            if (!video.isConnected || video.ended || video.paused || video.error ||
-                stream.getVideoTracks()[0].muted) stop();
-            if (includeAudio && (stream.getAudioTracks()[0].readyState === 'ended' || video.muted)) stop();
+            if (video.ended || video.error) return stop();
+            const interrupted = !video.isConnected || video.paused || stream.getVideoTracks()[0].muted;
+            if (!interrupted) interruptedAt = null;
+            else if (interruptedAt === null) interruptedAt = performance.now();
+            else if (performance.now() - interruptedAt >= 10000) stop();
         }, 500);
 
         recorder.ondataavailable = event => {
@@ -171,7 +213,7 @@
         try {
             frameID = video.requestVideoFrameCallback(draw);
             recorder.start(1000);
-            current = {id, stop};
+            current = {id, stop, video};
             return '';
         } catch {
             current = null;
@@ -182,6 +224,11 @@
 
     window.roomRecorder = {
         start,
+        setExpanded,
+        audioReady() {
+            const video = playingVideo();
+            return !!video && !video.muted && video.volume > 0;
+        },
         dimensions() {
             const video = playingVideo();
             return video ? [video.videoWidth, video.videoHeight] : null;

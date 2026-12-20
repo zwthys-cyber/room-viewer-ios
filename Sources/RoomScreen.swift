@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import SwiftUI
 import WebKit
@@ -21,29 +22,50 @@ struct RoomScreen: View {
                     .overlay(alignment: .top) {
                         if session.loading { ProgressView().padding() }
                     }
-                if !session.notice.isEmpty {
+                    .overlay(alignment: .topTrailing) {
+                        if session.expanded {
+                            HStack {
+                                if session.recording.phase == .recording {
+                                    Button("停止录制") { session.recording.stop(in: session.webView) }
+                                        .tint(.red)
+                                }
+                                Button { session.fullScreen() } label: {
+                                    Label("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .padding(8)
+                        }
+                    }
+                if !session.expanded && !session.notice.isEmpty {
                     Text(session.notice)
                         .font(.footnote)
                         .multilineTextAlignment(.center)
                         .padding(8)
                 }
-                RecordingControls(recording: session.recording, webView: session.webView,
-                                  loading: session.loading || session.selecting, target: $session.target)
-                HStack {
-                    Button(session.selecting ? "取消选择" : "最高画质") {
-                        session.toggleQualitySelection()
-                    }
-                    .disabled(session.recording.phase != .idle)
-                    Spacer()
-                    Button { session.fullScreen() } label: {
-                        Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
+                if !session.expanded {
+                    RecordingControls(recording: session.recording, webView: session.webView,
+                                      loading: session.loading || session.selecting, target: $session.target)
                 }
-                .disabled(session.loading)
-                .padding(.horizontal)
-                .frame(minHeight: 48)
+                if !session.expanded {
+                    HStack {
+                        Button(session.selecting ? "取消选择" : "最高画质") {
+                            session.toggleQualitySelection()
+                        }
+                        .disabled(session.recording.phase != .idle)
+                        Spacer()
+                        Button { session.fullScreen() } label: {
+                            Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
+                        }
+                    }
+                    .disabled(session.loading)
+                    .padding(.horizontal)
+                    .frame(minHeight: 48)
+                }
             }
         }
+        .toolbar(session.expanded ? .hidden : .visible, for: .navigationBar)
+        .statusBarHidden(session.expanded)
         .navigationTitle(name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -60,7 +82,13 @@ struct RoomScreen: View {
                 .disabled(session.recording.phase != .idle)
             }
         }
+        .sheet(item: Binding(get: { session.recording.preview }, set: { session.recording.preview = $0 })) { clip in
+            ClipPreview(clip: clip)
+                .onAppear { session.webView.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
+                .onDisappear { session.webView.setAllMediaPlaybackSuspended(false, completionHandler: nil) }
+        }
         .onAppear {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             if session.webView.url == nil { session.open(name) }
         }
         .onChange(of: scenePhase) { phase in
@@ -75,6 +103,7 @@ private struct RecordingControls: View {
     let loading: Bool
     @Binding var target: Int
     @AppStorage("recordPlayerAudio") private var includeAudio = true
+    @AppStorage("useAppAudio") private var useAppAudio = true
     @State private var dimensions: [Int] = []
 
     private var waiting: Bool {
@@ -89,9 +118,16 @@ private struct RecordingControls: View {
                     .accessibilityLabel("播放分辨率 \(dimensions[0]) 乘 \(dimensions[1])")
             }
             Spacer()
-            Toggle("录制原声", isOn: $includeAudio)
-                .fixedSize()
-                .disabled(recording.phase != .idle)
+            Menu {
+                Button("App 内录") { includeAudio = true; useAppAudio = true }
+                Button("播放器原声") { includeAudio = true; useAppAudio = false }
+                Button("静音") { includeAudio = false }
+            } label: {
+                Label(includeAudio ? (useAppAudio ? "App 内录" : "播放器原声") : "静音",
+                      systemImage: includeAudio ? "speaker.wave.2" : "speaker.slash")
+                    .frame(minHeight: 40)
+            }
+            .disabled(recording.phase != .idle)
         }
         .padding(.horizontal)
         .task(id: loading) {
@@ -118,7 +154,7 @@ private struct RecordingControls: View {
             if recording.phase == .recording {
                 recording.stop(in: webView)
             } else {
-                recording.start(in: webView, includeAudio: includeAudio, target: target)
+                recording.start(in: webView, includeAudio: includeAudio, useAppAudio: useAppAudio, target: target)
             }
         } label: {
             Label(recording.label, systemImage: recording.phase == .recording ? "stop.fill" : "record.circle")
@@ -129,11 +165,6 @@ private struct RecordingControls: View {
         .padding(.horizontal)
         .padding(.top, 6)
         .disabled(recording.phase == .idle ? (loading || waiting) : recording.phase != .recording)
-        .sheet(item: $recording.preview) { clip in
-            ClipPreview(clip: clip)
-                .onAppear { webView.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
-                .onDisappear { webView.setAllMediaPlaybackSuspended(false, completionHandler: nil) }
-        }
     }
 }
 
@@ -152,6 +183,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     @Published var loading = true
     @Published var failure: String?
     @Published var notice = ""
+    @Published var expanded = false
     @Published var selecting = false
     @Published var target = 0
     private var selectionTask: Task<Void, Never>?
@@ -185,6 +217,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        setExpanded(false)
         recording.interrupted()
         target = 0
         cancelSelection()
@@ -205,6 +238,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
 
     private func showFailure(_ error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled else { return }
+        setExpanded(false)
         recording.interrupted()
         cancelSelection()
         loading = false
@@ -212,6 +246,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        setExpanded(false)
         recording.interrupted()
         cancelSelection()
         failure = "播放器已停止，请重新加载。"
@@ -253,11 +288,22 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         }
     }
 
+    private func setExpanded(_ value: Bool) {
+        expanded = value
+        webView.scrollView.isScrollEnabled = !value
+        webView.isUserInteractionEnabled = !value
+    }
+
     func fullScreen() {
         cancelSelection()
-        webView.evaluateJavaScript(Self.enterFullScreen, in: nil, in: .defaultClient) { [weak self] result in
-            if (try? result.get()) as? Bool != true {
-                self?.notice = "请先播放视频，再点播放器内的全屏按钮。"
+        let expand = !expanded
+        webView.callAsyncJavaScript("return window.roomRecorder?.setExpanded(expand)",
+                                    arguments: ["expand": expand], in: nil, in: .defaultClient) { [weak self] result in
+            guard let self else { return }
+            if !expand || (try? result.get()) as? Bool == true {
+                self.setExpanded(expand)
+            } else {
+                self.notice = "请先播放视频，再进入全屏。"
             }
         }
     }
@@ -289,22 +335,6 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
             best.node.click();
         }
         return best.label;
-    })()
-    """#
-
-    private static let enterFullScreen = #"""
-    (() => {
-        if (!/(^|\.)stripchat\.com$/.test(location.hostname) || location.protocol !== 'https:') return false;
-        const videos = [...document.querySelectorAll('video')].filter(video => {
-            const rect = video.getBoundingClientRect();
-            return !video.paused && video.videoWidth && rect.width && rect.height &&
-                rect.bottom > 0 && rect.right > 0 && rect.top < innerHeight && rect.left < innerWidth;
-        });
-        const area = video => video.clientWidth * video.clientHeight;
-        const [video] = videos.sort((a, b) => area(b) - area(a));
-        if (!video || !video.webkitSupportsFullscreen || !video.webkitEnterFullscreen) return false;
-        video.webkitEnterFullscreen();
-        return true;
     })()
     """#
 }

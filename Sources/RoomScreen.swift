@@ -8,6 +8,8 @@ struct RoomScreen: View {
     let close: () -> Void
     @StateObject private var session = RoomSession()
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("recordPlayerAudio") private var includeAudio = true
+    @AppStorage("useAppAudio") private var useAppAudio = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,16 +27,36 @@ struct RoomScreen: View {
                     .overlay(alignment: .topTrailing) {
                         if session.expanded {
                             HStack {
-                                if session.recording.phase == .recording {
-                                    Button("停止录制") { session.recording.stop(in: session.webView) }
-                                        .tint(.red)
+                                if session.recording.phase == .idle {
+                                    Button { session.rotate() } label: {
+                                        Label("旋转画面", systemImage: "rotate.right")
+                                    }
                                 }
+                                Button {
+                                    if session.recording.phase == .recording {
+                                        session.recording.stop(in: session.webView)
+                                    } else {
+                                        session.recording.start(in: session.webView, includeAudio: includeAudio,
+                                                                useAppAudio: useAppAudio, target: session.target)
+                                    }
+                                } label: {
+                                    Label(session.recording.label, systemImage: session.recording.phase == .recording
+                                          ? "stop.fill" : "record.circle")
+                                }
+                                .disabled(session.recording.phase != .idle && session.recording.phase != .recording)
+                                .tint(.red)
                                 Button { session.fullScreen() } label: {
                                     Label("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left")
                                 }
                             }
+                            .labelStyle(.iconOnly)
                             .buttonStyle(.borderedProminent)
                             .padding(8)
+                        }
+                    }
+                    .overlay(alignment: .bottom) {
+                        if session.expanded && !session.recording.message.isEmpty {
+                            Text(session.recording.message).font(.footnote).padding(8).background(.thinMaterial)
                         }
                     }
                 if !session.expanded && !session.notice.isEmpty {
@@ -45,7 +67,8 @@ struct RoomScreen: View {
                 }
                 if !session.expanded {
                     RecordingControls(recording: session.recording, webView: session.webView,
-                                      loading: session.loading || session.selecting, target: $session.target)
+                                      loading: session.loading || session.selecting, target: $session.target,
+                                      includeAudio: $includeAudio, useAppAudio: $useAppAudio)
                     HStack {
                         Button(session.selecting ? "取消选择" : "最高画质") {
                             session.toggleQualitySelection()
@@ -100,8 +123,8 @@ private struct RecordingControls: View {
     let webView: WKWebView
     let loading: Bool
     @Binding var target: Int
-    @AppStorage("recordPlayerAudio") private var includeAudio = true
-    @AppStorage("useAppAudio") private var useAppAudio = true
+    @Binding var includeAudio: Bool
+    @Binding var useAppAudio: Bool
     @State private var dimensions: [Int] = []
 
     private var waiting: Bool {
@@ -117,11 +140,11 @@ private struct RecordingControls: View {
             }
             Spacer()
             Menu {
-                Button("App 内录") { includeAudio = true; useAppAudio = true }
+                Button("自动选音") { includeAudio = true; useAppAudio = true }
                 Button("播放器原声") { includeAudio = true; useAppAudio = false }
                 Button("静音") { includeAudio = false }
             } label: {
-                Label(includeAudio ? (useAppAudio ? "App 内录" : "播放器原声") : "静音",
+                Label(includeAudio ? (useAppAudio ? "自动选音" : "播放器原声") : "静音",
                       systemImage: includeAudio ? "speaker.wave.2" : "speaker.slash")
                     .frame(minHeight: 40)
             }
@@ -195,6 +218,10 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         super.init()
         recordingUpdates = recording.objectWillChange.sink { [weak self] in
             self?.objectWillChange.send()
+        }
+        recording.onPreviewStalled = { [weak self] in
+            self?.setExpanded(false)
+            self?.notice = "全屏画面停止更新，已返回播放器。"
         }
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
@@ -289,7 +316,10 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     private func setExpanded(_ value: Bool) {
         expanded = value
         webView.scrollView.isScrollEnabled = !value
-        webView.isUserInteractionEnabled = !value
+    }
+
+    func rotate() {
+        webView.evaluateJavaScript("window.roomRecorder?.rotate()", in: nil, in: .defaultClient, completionHandler: nil)
     }
 
     func fullScreen() {

@@ -6,24 +6,35 @@ import ReplayKit
 final class AppSoundCapture {
     private let queue = DispatchQueue(label: "RoomViewer.appAudio")
     private let writer: AVAssetWriter
-    private let input: AVAssetWriterInput
+    private var input: AVAssetWriterInput?
     private let url: URL
     private var accepting = false
-    private var started = false
     private var ownsCapture = false
 
     init(video: URL) throws {
         url = video.deletingPathExtension().appendingPathExtension("m4a")
         writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
-        input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+    }
+
+    // ReplayKit may provide mono, 44.1 kHz or 48 kHz depending on the audio route.
+    private func startWriter(_ buffer: CMSampleBuffer) -> Bool {
+        guard let format = CMSampleBufferGetFormatDescription(buffer),
+              let description = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              description.mSampleRate > 0, description.mChannelsPerFrame > 0 else { return false }
+        let channels = min(Int(description.mChannelsPerFrame), 2)
+        let track = AVAssetWriterInput(mediaType: .audio, outputSettings: [
             AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 48000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 160000
-        ])
-        input.expectsMediaDataInRealTime = true
-        guard writer.canAdd(input) else { throw CocoaError(.fileWriteUnknown) }
-        writer.add(input)
+            AVSampleRateKey: description.mSampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVEncoderBitRateKey: 80000 * channels
+        ], sourceFormatHint: format)
+        track.expectsMediaDataInRealTime = true
+        guard writer.canAdd(track) else { return false }
+        writer.add(track)
+        guard writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(buffer))
+        input = track
+        return true
     }
 
     @MainActor
@@ -47,14 +58,13 @@ final class AppSoundCapture {
 
     private func append(_ buffer: CMSampleBuffer) {
         guard accepting, CMSampleBufferDataIsReady(buffer) else { return }
-        if !started {
-            guard writer.startWriting() else {
-                accepting = false
-                return
-            }
-            writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(buffer))
-            started = true
+        guard CMSampleBufferGetNumSamples(buffer) > 0,
+              CMSampleBufferGetPresentationTimeStamp(buffer).isNumeric else { return }
+        if input == nil && !startWriter(buffer) {
+            accepting = false
+            return
         }
+        guard let input else { return }
         if input.isReadyForMoreMediaData, !input.append(buffer) { accepting = false }
     }
 
@@ -68,7 +78,7 @@ final class AppSoundCapture {
             }
         }
         if writer.status == .writing {
-            input.markAsFinished()
+            input?.markAsFinished()
             await writer.finishWriting()
         }
         return writer.status == .completed ? url : nil
@@ -107,11 +117,18 @@ enum ClipAudio {
     }
 
     // A track can contain only silence. Check decoded samples at several positions.
-    static func signalDescription(in asset: AVAsset) async -> String {
+    enum Signal: String {
+        case audible = "已检测到声音"
+        case missing = "无音轨"
+        case silent = "抽查片段未检测到声音"
+        case unknown = "音量检测不可用"
+    }
+
+    static func signal(in asset: AVAsset) async -> Signal {
         do {
-            guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return "无音轨" }
+            guard let track = try await asset.loadTracks(withMediaType: .audio).first else { return .missing }
             let duration = try await track.load(.timeRange).duration.seconds
-            guard duration.isFinite, duration > 0 else { return "音轨为空" }
+            guard duration.isFinite, duration > 0 else { return .missing }
             for start in [0, duration * 0.5, max(0, duration - 2)] {
                 let reader = try AVAssetReader(asset: asset)
                 let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
@@ -121,11 +138,11 @@ enum ClipAudio {
                     AVLinearPCMIsBigEndianKey: false,
                     AVLinearPCMIsNonInterleaved: false
                 ])
-                guard reader.canAdd(output) else { return "音量检测不可用" }
+                guard reader.canAdd(output) else { return .unknown }
                 reader.add(output)
                 reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
                                                duration: CMTime(seconds: 2, preferredTimescale: 600))
-                guard reader.startReading() else { return "音量检测不可用" }
+                guard reader.startReading() else { return .unknown }
                 while let sample = output.copyNextSampleBuffer() {
                     guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
                     let count = CMBlockBufferGetDataLength(block)
@@ -136,15 +153,15 @@ enum ClipAudio {
                     }
                     if status == noErr, samples.contains(where: { $0.magnitude > 32 }) {
                         reader.cancelReading()
-                        return "已检测到声音"
+                        return .audible
                     }
                 }
-                if reader.status == .failed { return "音量检测不可用" }
+                if reader.status == .failed { return .unknown }
                 if duration <= 2 { break }
             }
-            return "抽查片段未检测到声音"
+            return .silent
         } catch {
-            return "音量检测不可用"
+            return .unknown
         }
     }
 }

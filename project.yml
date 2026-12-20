@@ -22,6 +22,26 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Room Viewer
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        MARKETING_VERSION: "1.4"
-        CURRENT_PROJECT_VERSION: "5"
+        MARKETING_VERSION: "1.5"
+        CURRENT_PROJECT_VERSION: "6"
         SWIFT_VERSION: "5.0"
+  RoomViewerTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources: [Tests]
+    dependencies:
+      - target: RoomViewer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.roomviewer.tests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+schemes:
+  RoomViewer:
+    build:
+      targets:
+        RoomViewer: all
+    test:
+      targets:
+        - RoomViewerTests

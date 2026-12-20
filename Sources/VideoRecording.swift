@@ -34,6 +34,11 @@ struct ClipPreview: View {
                 Button("完成") { dismiss() }
             }
             .onAppear {
+                let audio = AVAudioSession.sharedInstance()
+                try? audio.setCategory(.playback, mode: .moviePlayback)
+                try? audio.setActive(true)
+                player.isMuted = false
+                player.volume = 1
                 player.replaceCurrentItem(with: AVPlayerItem(url: clip.url))
                 player.play()
             }
@@ -49,6 +54,7 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     @Published private(set) var message = ""
     @Published var preview: RecordedClip?
 
+    var onPreviewStalled: (() -> Void)?
     private var handle: FileHandle?
     private var temporaryURL: URL?
     private var timeout: Task<Void, Never>?
@@ -113,16 +119,18 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                     return
                 }
                 appSound = capture
-                startVideo(in: webView, id: id, includeAudio: false, target: target)
+                startVideo(in: webView, id: id, includeAudio: true, target: target)
             } catch {
-                if sessionID == id { reset("无法启动 App 内录，可切换到「播放器原声」。") }
+                guard sessionID == id, phase == .starting else { return }
+                message = "App 内录不可用，已切换到播放器原声。"
+                startVideo(in: webView, id: id, includeAudio: true, target: target)
             }
         }
     }
 
     private func startVideo(in webView: WKWebView, id: String, includeAudio: Bool, target: Int) {
-        let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio, "target": target]
-        webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target)", arguments: arguments,
+        let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio, "target": target, "backup": appSound != nil]
+        webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target, backup)", arguments: arguments,
                                     in: nil, in: world) { [weak self] result in
             guard let self, self.sessionID == id, self.phase == .starting else { return }
             guard let reason = (try? result.get()) as? String else {
@@ -162,8 +170,16 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage,
                                replyHandler: @escaping (Any?, String?) -> Void) {
-        guard message.frameInfo.isMainFrame, let data = message.body as? [String: String],
-              let id = sessionID, data["id"] == id, phase != .saving, let handle else {
+        guard message.frameInfo.isMainFrame, let data = message.body as? [String: String] else {
+            replyHandler(nil, "Invalid recording message")
+            return
+        }
+        if data["event"] == "previewStalled" {
+            onPreviewStalled?()
+            replyHandler(true, nil)
+            return
+        }
+        guard let id = sessionID, data["id"] == id, phase != .saving, let handle else {
             replyHandler(nil, "Inactive recording")
             return
         }
@@ -202,16 +218,24 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
         do {
             try handle?.close()
             handle = nil
-            let combined: URL?
-            if let sound {
-                combined = try? await ClipAudio.combine(video: file, sound: sound)
-            } else {
-                combined = nil
-            }
+            // Keep the synchronized player track if it carries sound. A silent
+            // ReplayKit track must never replace a working player recording.
+            var asset = AVURLAsset(url: file)
+            var signal = await ClipAudio.signal(in: asset)
+            var combined: URL?
             defer {
                 if let combined { try? FileManager.default.removeItem(at: combined) }
             }
-            let asset = AVURLAsset(url: combined ?? file)
+            if signal != .audible, let sound,
+               let result = try? await ClipAudio.combine(video: file, sound: sound) {
+                combined = result
+                let candidate = AVURLAsset(url: result)
+                let candidateSignal = await ClipAudio.signal(in: candidate)
+                if candidateSignal == .audible || (signal == .missing && candidateSignal != .missing) {
+                    asset = candidate
+                    signal = candidateSignal
+                }
+            }
             let tracks = try await asset.loadTracks(withMediaType: .video)
             let duration = try await asset.load(.duration)
             guard let video = tracks.first, duration.seconds > 0, try await asset.load(.isPlayable) else {
@@ -219,17 +243,12 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                 return
             }
             let size = try await video.load(.naturalSize)
-            let audioStatus: String
-            if capture != nil && combined == nil {
-                audioStatus = "App 内录未成功，可改用播放器原声"
-            } else {
-                audioStatus = await ClipAudio.signalDescription(in: asset)
-            }
+            let audioStatus = signal.rawValue
             let directory = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let destination = directory.appendingPathComponent(file.lastPathComponent)
-            try FileManager.default.moveItem(at: combined ?? file, to: destination)
-            if combined == nil { temporaryURL = nil }
+            try FileManager.default.moveItem(at: asset.url, to: destination)
+            if asset.url == file { temporaryURL = nil }
             reset("")
             preview = RecordedClip(url: destination, dimensions: "\(Int(size.width)) × \(Int(size.height))",
                                    audioStatus: audioStatus)

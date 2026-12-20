@@ -4,6 +4,8 @@ import WebKit
 
 struct RecordedClip: Identifiable {
     let url: URL
+    let dimensions: String
+    let hasAudio: Bool
     var id: URL { url }
 }
 
@@ -16,6 +18,8 @@ struct ClipPreview: View {
         NavigationStack {
             VStack(spacing: 20) {
                 VideoPlayer(player: player)
+                Text("\(clip.dimensions) · \(clip.hasAudio ? "含音轨" : "无音轨")")
+                    .font(.subheadline.monospacedDigit())
                 Text("已保存到「文件」中的 Room Viewer / Recordings")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -71,7 +75,7 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                                                forMainFrameOnly: true, in: world))
     }
 
-    func start(in webView: WKWebView) {
+    func start(in webView: WKWebView, includeAudio: Bool, target: Int) {
         guard phase == .idle else { return }
         let id = UUID().uuidString
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".mp4")
@@ -87,7 +91,8 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
         temporaryURL = file
         message = ""
         phase = .starting
-        webView.callAsyncJavaScript("return window.roomRecorder?.start(id)", arguments: ["id": id],
+        let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio, "target": target]
+        webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target)", arguments: arguments,
                                     in: nil, in: world) { [weak self] result in
             guard let self, self.sessionID == id, self.phase == .starting else { return }
             guard let reason = (try? result.get()) as? String else {
@@ -165,17 +170,20 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
             let asset = AVURLAsset(url: file)
             let tracks = try await asset.loadTracks(withMediaType: .video)
             let duration = try await asset.load(.duration)
-            guard !tracks.isEmpty, duration.seconds > 0, try await asset.load(.isPlayable) else {
+            guard let video = tracks.first, duration.seconds > 0, try await asset.load(.isPlayable) else {
                 reset("视频过短或没有可播放的画面。")
                 return
             }
+            let size = try await video.load(.naturalSize)
+            let audio = try await asset.loadTracks(withMediaType: .audio)
             let directory = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let destination = directory.appendingPathComponent(file.lastPathComponent)
             try FileManager.default.moveItem(at: file, to: destination)
             temporaryURL = nil
             reset("")
-            preview = RecordedClip(url: destination)
+            preview = RecordedClip(url: destination, dimensions: "\(Int(size.width)) × \(Int(size.height))",
+                                   hasAudio: !audio.isEmpty)
         } catch {
             reset("录像保存失败。\(error.localizedDescription)")
         }

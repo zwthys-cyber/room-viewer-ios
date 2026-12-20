@@ -27,11 +27,13 @@ struct RoomScreen: View {
                         .multilineTextAlignment(.center)
                         .padding(8)
                 }
-                RecordingControls(recording: session.recording, webView: session.webView, loading: session.loading)
+                RecordingControls(recording: session.recording, webView: session.webView,
+                                  loading: session.loading || session.selecting, target: $session.target)
                 HStack {
                     Button(session.selecting ? "取消选择" : "最高画质") {
                         session.toggleQualitySelection()
                     }
+                    .disabled(session.recording.phase != .idle)
                     Spacer()
                     Button { session.fullScreen() } label: {
                         Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -71,8 +73,44 @@ private struct RecordingControls: View {
     @ObservedObject var recording: VideoRecording
     let webView: WKWebView
     let loading: Bool
+    @Binding var target: Int
+    @AppStorage("recordPlayerAudio") private var includeAudio = true
+    @State private var dimensions: [Int] = []
+
+    private var waiting: Bool {
+        target > 0 && (dimensions.min() ?? 0) < target && recording.phase == .idle
+    }
 
     var body: some View {
+        HStack {
+            if dimensions.count == 2 {
+                Text("\(dimensions[0]) × \(dimensions[1])")
+                    .font(.footnote.monospacedDigit())
+                    .accessibilityLabel("播放分辨率 \(dimensions[0]) 乘 \(dimensions[1])")
+            }
+            Spacer()
+            Toggle("录制原声", isOn: $includeAudio)
+                .fixedSize()
+                .disabled(recording.phase != .idle)
+        }
+        .padding(.horizontal)
+        .task(id: loading) {
+            dimensions = []
+            guard !loading else { return }
+            while !Task.isCancelled {
+                let value = try? await webView.evaluateJavaScript(
+                    "window.roomRecorder?.dimensions()", in: nil, contentWorld: .defaultClient
+                )
+                guard !Task.isCancelled else { return }
+                let size = value as? [Int] ?? []
+                if size != dimensions { dimensions = size }
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+        if waiting {
+            Button("正在等待 \(target)p · 取消等待") { target = 0 }
+                .font(.footnote)
+        }
         if !recording.message.isEmpty {
             Text(recording.message).font(.footnote).padding(.horizontal)
         }
@@ -80,7 +118,7 @@ private struct RecordingControls: View {
             if recording.phase == .recording {
                 recording.stop(in: webView)
             } else {
-                recording.start(in: webView)
+                recording.start(in: webView, includeAudio: includeAudio, target: target)
             }
         } label: {
             Label(recording.label, systemImage: recording.phase == .recording ? "stop.fill" : "record.circle")
@@ -90,8 +128,12 @@ private struct RecordingControls: View {
         .tint(.red)
         .padding(.horizontal)
         .padding(.top, 6)
-        .disabled(recording.phase == .idle ? loading : recording.phase != .recording)
-        .sheet(item: $recording.preview) { ClipPreview(clip: $0) }
+        .disabled(recording.phase == .idle ? (loading || waiting) : recording.phase != .recording)
+        .sheet(item: $recording.preview) { clip in
+            ClipPreview(clip: clip)
+                .onAppear { webView.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
+                .onDisappear { webView.setAllMediaPlaybackSuspended(false, completionHandler: nil) }
+        }
     }
 }
 
@@ -111,6 +153,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     @Published var failure: String?
     @Published var notice = ""
     @Published var selecting = false
+    @Published var target = 0
     private var selectionTask: Task<Void, Never>?
 
     override init() {
@@ -143,6 +186,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         recording.interrupted()
+        target = 0
         cancelSelection()
         loading = true
     }
@@ -186,6 +230,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
             return
         }
         selecting = true
+        target = 0
         notice = "请在 20 秒内打开播放器的画质菜单，保持列表展开。"
         selectionTask = Task {
             for _ in 0..<40 {
@@ -196,7 +241,8 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
                 guard !Task.isCancelled else { return }
                 if let label = result as? String {
                     selecting = false
-                    notice = "已请求 \(label)，请在播放器内确认实际画质。"
+                    target = Int(label.prefix(while: { $0.isNumber })) ?? 0
+                    notice = "已请求 \(label)"
                     return
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)

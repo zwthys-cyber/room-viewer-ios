@@ -219,7 +219,6 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     override init() {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
-        configuration.allowsBackgroundMediaPlayback = true
         configuration.preferences.isElementFullscreenEnabled = true
         recording.install(on: configuration.userContentController)
         webView = WKWebView(frame: .zero, configuration: configuration)

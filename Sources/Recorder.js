@@ -133,6 +133,23 @@
         }
     }
 
+    function enterPictureInPicture() {
+        const video = expanded?.video || playingVideo();
+        if (!video) return false;
+        if (expanded) setExpanded(false);
+        try {
+            if (typeof video.webkitSetPresentationMode === 'function') {
+                video.webkitSetPresentationMode('picture-in-picture');
+                return true;
+            }
+            if (typeof video.requestPictureInPicture === 'function') {
+                video.requestPictureInPicture().catch(() => {});
+                return true;
+            }
+        } catch {}
+        return false;
+    }
+
     document.addEventListener('visibilitychange', () => {
         if (expanded) {
             expanded.lastUpdate = performance.now();
@@ -281,12 +298,13 @@
         return addBridgeAudio(media, stream, id);
     }
 
-    async function start(id, includeAudio, target) {
+    async function start(id, includeAudio, target, maxFps = 0) {
         if (current) return '录制正在进行中。';
         const video = playingVideo();
         if (!video) return '请先在直播间内播放视频，再开始录制。';
         if (Math.min(video.videoWidth, video.videoHeight) < target) return '请等待播放器切换到目标分辨率。';
         const audio = includeAudio ? audioElement(video) : null;
+        const fpsLimit = Math.max(0, Math.min(240, Number(maxFps) || 0));
         if (!window.MediaRecorder?.isTypeSupported('video/mp4') ||
             !HTMLCanvasElement.prototype.captureStream) return '当前设备不支持视频录制。';
 
@@ -316,7 +334,7 @@
         }
         try {
             paintFrame(context, video, quarterTurns);
-            stream = canvas.captureStream(60);
+            stream = canvas.captureStream(fpsLimit > 0 ? fpsLimit : 120);
             if (includeAudio) {
                 if (!(audio && tryDirectAudio(audio, stream))) {
                     mseAudio = await prepareMSEAudio(video, id);
@@ -336,7 +354,7 @@
             }
             const options = {
                 mimeType: 'video/mp4',
-                videoBitsPerSecond: Math.min(40000000, Math.max(2000000, canvas.width * canvas.height * 8))
+                videoBitsPerSecond: Math.min(60000000, Math.max(2000000, canvas.width * canvas.height * 8))
             };
             if (stream.getAudioTracks().length) options.audioBitsPerSecond = 160000;
             recorder = new MediaRecorder(stream, options);
@@ -354,12 +372,23 @@
         let queuedBytes = 0;
         let failed = false;
         let frameID;
+        let videoFrameID;
+        let fallbackTimer;
+        let drawGeneration = 0;
+        let frameMode = 'raf';
         let lastDraw = -1;
+        let lastAccepted = 0;
+        let videoFrameCallbacks = 0;
         let interruptedAt = null;
         let stopping = false;
         function cleanup() {
             clearInterval(watch);
+            clearTimeout(fallbackTimer);
+            drawGeneration++;
             if (frameID !== undefined) cancelAnimationFrame(frameID);
+            if (videoFrameID !== undefined && typeof video.cancelVideoFrameCallback === 'function') {
+                try { video.cancelVideoFrameCallback(videoFrameID); } catch {}
+            }
             releaseTracks();
         }
         function stop() {
@@ -367,17 +396,57 @@
             stopping = true;
             if (recorder.state !== 'inactive') recorder.stop();
         }
-        function draw() {
-            if (stopping) return;
+        function renderCurrentFrame(now, generation) {
+            if (stopping || generation !== drawGeneration) return;
+            if (video.readyState < 2 || video.currentTime === lastDraw) return;
+            const interval = fpsLimit > 0 ? (1000 / fpsLimit) * 0.9 : 0;
+            if (interval && now - lastAccepted < interval) return;
             try {
-                if (video.readyState >= 2 && video.currentTime !== lastDraw) {
-                    paintFrame(context, video, quarterTurns);
-                    lastDraw = video.currentTime;
-                }
+                paintFrame(context, video, quarterTurns);
+                lastDraw = video.currentTime;
+                lastAccepted = now;
             } catch (error) {
-                if (error.name !== 'InvalidStateError') return stop();
+                if (error.name !== 'InvalidStateError') stop();
             }
-            frameID = requestAnimationFrame(draw);
+        }
+        function scheduleFrames(generation) {
+            if (stopping || generation !== drawGeneration) return;
+            if (frameMode === 'video') {
+                videoFrameID = video.requestVideoFrameCallback(() => {
+                    if (stopping || generation !== drawGeneration) return;
+                    videoFrameCallbacks++;
+                    renderCurrentFrame(performance.now(), generation);
+                    scheduleFrames(generation);
+                });
+            } else {
+                frameID = requestAnimationFrame(function loop(now) {
+                    if (stopping || generation !== drawGeneration) return;
+                    renderCurrentFrame(now, generation);
+                    frameID = requestAnimationFrame(loop);
+                });
+            }
+        }
+        function startFrames() {
+            drawGeneration++;
+            const generation = drawGeneration;
+            if (typeof video.requestVideoFrameCallback === 'function') {
+                frameMode = 'video';
+                scheduleFrames(generation);
+                fallbackTimer = setTimeout(() => {
+                    if (stopping || generation !== drawGeneration || frameMode !== 'video') return;
+                    if (videoFrameCallbacks === 0) {
+                        drawGeneration++;
+                        if (videoFrameID !== undefined && typeof video.cancelVideoFrameCallback === 'function') {
+                            try { video.cancelVideoFrameCallback(videoFrameID); } catch {}
+                        }
+                        frameMode = 'raf';
+                        scheduleFrames(drawGeneration);
+                    }
+                }, 400);
+            } else {
+                frameMode = 'raf';
+                scheduleFrames(generation);
+            }
         }
         const watch = setInterval(() => {
             if (video.ended || video.error) return stop();
@@ -425,8 +494,9 @@
             paintFrame(context, video, quarterTurns);
             const startTime = video.currentTime;
             lastDraw = startTime;
+            lastAccepted = performance.now();
             mseAudio?.start(startTime);
-            frameID = requestAnimationFrame(draw);
+            startFrames();
             recorder.start(1000);
             current = {id, stop, video};
             return '';
@@ -443,6 +513,7 @@
         setExpanded,
         rotate,
         resumeAfterBackground,
+        enterPictureInPicture,
         audioReady() {
             const video = playingVideo();
             return !!(video && audioElement(video));

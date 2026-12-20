@@ -151,7 +151,7 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                                                forMainFrameOnly: true, in: world))
     }
 
-    func start(in webView: WKWebView, includeAudio: Bool, target: Int) {
+    func start(in webView: WKWebView, includeAudio: Bool, target: Int, frameRate: Int = 0) {
         guard phase == .idle else { return }
         let id = UUID().uuidString
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".mp4")
@@ -167,8 +167,9 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
         temporaryURL = file
         message = ""
         phase = .starting
-        let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio, "target": target]
-        webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target)", arguments: arguments,
+        let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio,
+                                         "target": target, "maxFps": frameRate]
+        webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target, maxFps)", arguments: arguments,
                                     in: nil, in: world) { [weak self] result in
             guard let self, self.sessionID == id, self.phase == .starting else { return }
             guard let reason = (try? result.get()) as? String else {

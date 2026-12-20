@@ -22,13 +22,16 @@ struct RoomViewerApp: App {
 private struct RoomEntry: View {
     @Binding var room: String
     @State private var input = ""
+    @ObservedObject private var store = RoomStore.shared
+    @State private var statuses: [String: RoomLiveStatus] = [:]
+    @State private var checking = false
 
     private var roomName: String? {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
         let name: String
         if let url = URL(string: value), let host = url.host?.lowercased() {
             guard url.scheme?.lowercased() == "https",
-                  ["stripchat.com", "www.stripchat.com", "zh.stripchat.com"].contains(host),
+                  ["stripchat.com", "www.stripchat.com", "zh.stripchat.com", "hu.stripchat.com"].contains(host),
                   url.pathComponents.count == 2 else { return nil }
             name = url.lastPathComponent
         } else {
@@ -52,8 +55,18 @@ private struct RoomEntry: View {
                     .disabled(roomName == nil)
             } footer: {
                 Text(input.isEmpty || roomName != nil
-                     ? "下次启动将自动进入该房间，点返回可清除记录。"
+                     ? "打开过的房间会保存在最近观看中，可收藏常用房间。"
                      : "请检查房间名，或粘贴完整的 HTTPS 房间链接。")
+            }
+            if !store.favorites.isEmpty {
+                Section("收藏") {
+                    ForEach(store.favorites) { saved in roomRow(saved) }
+                }
+            }
+            if !store.history.isEmpty {
+                Section("最近观看") {
+                    ForEach(store.history) { saved in roomRow(saved) }
+                }
             }
             NavigationLink("用直链播放") {
                 PlayerScreen()
@@ -62,10 +75,111 @@ private struct RoomEntry: View {
             }
         }
         .navigationTitle("直播间")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    Task { await refreshStatuses() }
+                } label: {
+                    if checking {
+                        ProgressView()
+                    } else {
+                        Label("刷新开播状态", systemImage: "arrow.clockwise")
+                    }
+                }
+                .disabled(store.rooms.isEmpty || checking)
+            }
+        }
+        .task(id: store.rooms.map(\.username).joined(separator: ",")) {
+            await refreshStatuses()
+        }
+    }
+
+    private func roomRow(_ saved: SavedRoom) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                open(saved.username)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(saved.username)
+                        .foregroundStyle(.primary)
+                    statusView(for: saved.username)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Button {
+                store.toggleFavorite(saved.username)
+            } label: {
+                Image(systemName: saved.isFavorite ? "star.fill" : "star")
+                    .foregroundStyle(saved.isFavorite ? .yellow : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(saved.isFavorite ? "取消收藏" : "收藏")
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                store.remove(saved.username)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func statusView(for username: String) -> some View {
+        if let status = statuses[username] {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor(status))
+                    .frame(width: 8, height: 8)
+                Text(status.title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            Text(checking ? "检查中…" : "开播状态未检查")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func statusColor(_ status: RoomLiveStatus) -> Color {
+        switch status {
+        case .live: return .green
+        case .privateShow: return .orange
+        case .offline, .notFound: return .gray
+        case .unknown: return .red
+        }
+    }
+
+    @MainActor
+    private func refreshStatuses() async {
+        let names = store.rooms.map(\.username)
+        guard !names.isEmpty, !checking else { return }
+        checking = true
+        defer { checking = false }
+        var results: [String: RoomLiveStatus] = [:]
+        await withTaskGroup(of: (String, RoomLiveStatus).self) { group in
+            for name in names {
+                group.addTask {
+                    (name, await RoomStatusChecker.check(name))
+                }
+            }
+            for await (name, status) in group {
+                results[name] = status
+            }
+        }
+        statuses = results
+    }
+
+    private func open(_ name: String) {
+        store.recordOpen(name)
+        room = name
     }
 
     private func openRoom() {
-        if let roomName { room = roomName }
+        if let roomName { open(roomName) }
     }
 }
 

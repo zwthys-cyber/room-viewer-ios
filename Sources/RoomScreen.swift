@@ -9,6 +9,8 @@ struct RoomScreen: View {
     @StateObject private var session = RoomSession()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("recordPlayerAudio") private var includeAudio = true
+    @AppStorage("recordFrameRate") private var frameRate = 0
+    @State private var isFavorite = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,7 +38,7 @@ struct RoomScreen: View {
                                         session.recording.stop(in: session.webView)
                                     } else {
                                         session.recording.start(in: session.webView, includeAudio: includeAudio,
-                                                                target: session.target)
+                                                                target: session.target, frameRate: frameRate)
                                     }
                                 } label: {
                                     Label(session.recording.label, systemImage: session.recording.phase == .recording
@@ -44,6 +46,9 @@ struct RoomScreen: View {
                                 }
                                 .disabled(session.recording.phase != .idle && session.recording.phase != .recording)
                                 .tint(.red)
+                                Button { session.pictureInPicture() } label: {
+                                    Label("画中画", systemImage: "pip.enter")
+                                }
                                 Button { session.fullScreen() } label: {
                                     Label("退出全屏", systemImage: "arrow.down.right.and.arrow.up.left")
                                 }
@@ -67,13 +72,16 @@ struct RoomScreen: View {
                 if !session.expanded {
                     RecordingControls(recording: session.recording, webView: session.webView,
                                       loading: session.loading || session.selecting, target: $session.target,
-                                      includeAudio: $includeAudio)
+                                      includeAudio: $includeAudio, frameRate: $frameRate)
                     HStack {
                         Button(session.selecting ? "取消选择" : "最高画质") {
                             session.toggleQualitySelection()
                         }
                         .disabled(session.recording.phase != .idle)
                         Spacer()
+                        Button { session.pictureInPicture() } label: {
+                            Label("画中画", systemImage: "pip.enter")
+                        }
                         Button { session.fullScreen() } label: {
                             Label("全屏", systemImage: "arrow.up.left.and.arrow.down.right")
                         }
@@ -95,7 +103,13 @@ struct RoomScreen: View {
                 }
                 .disabled(session.recording.phase != .idle)
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Button {
+                    RoomStore.shared.toggleFavorite(name)
+                    isFavorite = RoomStore.shared.isFavorite(name)
+                } label: {
+                    Label(isFavorite ? "取消收藏" : "收藏", systemImage: isFavorite ? "star.fill" : "star")
+                }
                 Button { session.open(name) } label: {
                     Label("重新加载房间", systemImage: "arrow.clockwise")
                 }
@@ -109,6 +123,8 @@ struct RoomScreen: View {
         }
         .onAppear {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            RoomStore.shared.recordOpen(name)
+            isFavorite = RoomStore.shared.isFavorite(name)
             if session.webView.url == nil { session.open(name) }
         }
         .onChange(of: scenePhase) { phase in
@@ -132,6 +148,7 @@ private struct RecordingControls: View {
     let loading: Bool
     @Binding var target: Int
     @Binding var includeAudio: Bool
+    @Binding var frameRate: Int
     @State private var dimensions: [Int] = []
 
     private var waiting: Bool {
@@ -152,6 +169,17 @@ private struct RecordingControls: View {
             } label: {
                 Label(includeAudio ? "录制原声" : "静音",
                       systemImage: includeAudio ? "speaker.wave.2" : "speaker.slash")
+                    .frame(minHeight: 40)
+            }
+            .disabled(recording.phase != .idle)
+            Menu {
+                Button("跟随源帧率") { frameRate = 0 }
+                Button("30 帧") { frameRate = 30 }
+                Button("60 帧") { frameRate = 60 }
+                Button("120 帧（高帧率）") { frameRate = 120 }
+            } label: {
+                Label(frameRate == 0 ? "跟随源帧率" : "\(frameRate) fps",
+                      systemImage: "speedometer")
                     .frame(minHeight: 40)
             }
             .disabled(recording.phase != .idle)
@@ -181,7 +209,7 @@ private struct RecordingControls: View {
             if recording.phase == .recording {
                 recording.stop(in: webView)
             } else {
-                recording.start(in: webView, includeAudio: includeAudio, target: target)
+                recording.start(in: webView, includeAudio: includeAudio, target: target, frameRate: frameRate)
             }
         } label: {
             Label(recording.label, systemImage: recording.phase == .recording ? "stop.fill" : "record.circle")
@@ -219,6 +247,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     override init() {
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
+        configuration.allowsPictureInPictureMediaPlayback = true
         configuration.preferences.isElementFullscreenEnabled = true
         recording.install(on: configuration.userContentController)
         webView = WKWebView(frame: .zero, configuration: configuration)
@@ -373,6 +402,15 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     func resumeAfterBackground() {
         webView.evaluateJavaScript("window.roomRecorder?.resumeAfterBackground()", in: nil, in: .defaultClient,
                                    completionHandler: nil)
+    }
+
+    func pictureInPicture() {
+        cancelSelection()
+        setExpanded(false)
+        webView.evaluateJavaScript("window.roomRecorder?.enterPictureInPicture()", in: nil, in: .defaultClient) { [weak self] result in
+            guard let self, let entered = result as? Bool, !entered else { return }
+            self.notice = "当前播放器不支持画中画。"
+        }
     }
 
     func fullScreen() {

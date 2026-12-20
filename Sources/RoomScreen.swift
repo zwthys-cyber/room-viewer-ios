@@ -99,7 +99,7 @@ struct RoomScreen: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 Button { session.stop(); close() } label: {
-                    Label("返回", systemImage: "chevron.left")
+                    Label("列表", systemImage: "list.bullet")
                 }
                 .disabled(session.recording.phase != .idle)
             }

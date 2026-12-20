@@ -9,7 +9,6 @@ struct RoomScreen: View {
     @StateObject private var session = RoomSession()
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("recordPlayerAudio") private var includeAudio = true
-    @AppStorage("useAppAudio") private var useAppAudio = true
 
     var body: some View {
         VStack(spacing: 0) {
@@ -37,7 +36,7 @@ struct RoomScreen: View {
                                         session.recording.stop(in: session.webView)
                                     } else {
                                         session.recording.start(in: session.webView, includeAudio: includeAudio,
-                                                                useAppAudio: useAppAudio, target: session.target)
+                                                                target: session.target)
                                     }
                                 } label: {
                                     Label(session.recording.label, systemImage: session.recording.phase == .recording
@@ -68,7 +67,7 @@ struct RoomScreen: View {
                 if !session.expanded {
                     RecordingControls(recording: session.recording, webView: session.webView,
                                       loading: session.loading || session.selecting, target: $session.target,
-                                      includeAudio: $includeAudio, useAppAudio: $useAppAudio)
+                                      includeAudio: $includeAudio)
                     HStack {
                         Button(session.selecting ? "取消选择" : "最高画质") {
                             session.toggleQualitySelection()
@@ -124,7 +123,6 @@ private struct RecordingControls: View {
     let loading: Bool
     @Binding var target: Int
     @Binding var includeAudio: Bool
-    @Binding var useAppAudio: Bool
     @State private var dimensions: [Int] = []
 
     private var waiting: Bool {
@@ -140,11 +138,10 @@ private struct RecordingControls: View {
             }
             Spacer()
             Menu {
-                Button("自动选音") { includeAudio = true; useAppAudio = true }
-                Button("播放器原声") { includeAudio = true; useAppAudio = false }
+                Button("录制原声") { includeAudio = true }
                 Button("静音") { includeAudio = false }
             } label: {
-                Label(includeAudio ? (useAppAudio ? "自动选音" : "播放器原声") : "静音",
+                Label(includeAudio ? "录制原声" : "静音",
                       systemImage: includeAudio ? "speaker.wave.2" : "speaker.slash")
                     .frame(minHeight: 40)
             }
@@ -175,7 +172,7 @@ private struct RecordingControls: View {
             if recording.phase == .recording {
                 recording.stop(in: webView)
             } else {
-                recording.start(in: webView, includeAudio: includeAudio, useAppAudio: useAppAudio, target: target)
+                recording.start(in: webView, includeAudio: includeAudio, target: target)
             }
         } label: {
             Label(recording.label, systemImage: recording.phase == .recording ? "stop.fill" : "record.circle")

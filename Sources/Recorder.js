@@ -2,11 +2,12 @@
 (() => {
     if (location.protocol !== 'https:' || !/(^|\.)stripchat\.com$/.test(location.hostname)) return;
     const bridge = window.webkit.messageHandlers.videoRecording;
+    const TARGET_ATTR = 'data-roomviewer-audio-target';
+    const STATE_ATTR = 'data-roomviewer-audio';
+    const BUS_ATTR = 'data-roomviewer-audio-bus';
     let current = null;
-    let audioContext;
     let expanded = null;
     let quarterTurns = 0;
-    const audioSources = new WeakMap();
 
     function visibleArea(video) {
         const rect = video.getBoundingClientRect();
@@ -116,62 +117,98 @@
     }
 
     function audioElement(video) {
-        if (!video || video.muted || video.volume === 0 ||
-            video.srcObject?.getAudioTracks?.().length === 0 || video.audioTracks?.length === 0) {
-            // Some players render the room's audio and video in separate elements.
-            const audible = [...document.querySelectorAll('audio')].filter(a =>
-                !a.paused && !a.ended && !a.muted && a.volume > 0 && a.readyState >= 2);
-            if (audible.length === 1) return audible[0];
+        const playing = el => el && !el.paused && !el.ended && !el.muted && el.volume > 0 && el.readyState >= 2;
+        const stream = video?.srcObject;
+        const hasAudio = !stream?.getAudioTracks ||
+            stream.getAudioTracks().some(t => t.readyState === 'live' && t.enabled);
+        // Some players render the room's audio and video in separate elements.
+        const audible = [...document.querySelectorAll('audio, video')].filter(el => el !== video && playing(el));
+        const separate = audible.sort((a, b) => visibleArea(b) - visibleArea(a))[0] || null;
+        if (playing(video) && hasAudio) {
+            const videoAudio = video.audioTracks ? video.audioTracks.length > 0 : true;
+            if (videoAudio || !separate) return video;
         }
-        return video;
+        return separate;
     }
 
-    async function addPlayerAudio(video, stream) {
-        const input = video.srcObject?.getAudioTracks?.().find(t => t.readyState === 'live' && t.enabled);
+    function waitForAudioBridge(token, timeout) {
+        return new Promise(resolve => {
+            const deadline = performance.now() + timeout;
+            function check() {
+                const value = document.documentElement.getAttribute(STATE_ATTR) || '';
+                const sep = value.indexOf('|');
+                if (sep > 0 && value.slice(0, sep) === token) {
+                    resolve(value.slice(sep + 1));
+                    return;
+                }
+                if (performance.now() >= deadline) {
+                    resolve('timeout');
+                    return;
+                }
+                setTimeout(check, 50);
+            }
+            check();
+        });
+    }
+
+    async function addBridgeAudio(media, stream, id) {
+        const token = id.replace(/[^a-z0-9]/gi, '') + Date.now().toString(36);
+        media.setAttribute(TARGET_ATTR, token);
+        document.documentElement.setAttribute(STATE_ATTR, '');
+        const result = await waitForAudioBridge(token, 8000);
+        const release = () => media.removeAttribute(TARGET_ATTR);
+        if (result !== 'ok') {
+            release();
+            const reason = result.startsWith('error:') ? result.slice(6) : result;
+            if (reason === 'cors') throw new Error('直播源未允许跨域取音，无法录制原声。');
+            if (reason === 'suspended') throw new Error('请先在播放器中点击画面并打开声音，再开始录制。');
+            if (reason === 'playback' || reason === 'target' || reason === 'source') {
+                throw new Error('播放器画面已变化，请等播放稳定后重试。');
+            }
+            throw new Error('无法获取直播原声，可关闭「录制原声」后重试。');
+        }
+        const bus = [...document.querySelectorAll('[' + BUS_ATTR + ']')]
+            .find(el => el.getAttribute(BUS_ATTR) === token);
+        const track = bus?.srcObject?.getAudioTracks?.().find(t => t.readyState === 'live');
+        if (!track) {
+            release();
+            throw new Error('无法获取直播原声，可关闭「录制原声」后重试。');
+        }
+        stream.addTrack(track.clone());
+        return release;
+    }
+
+    async function addPlayerAudio(media, stream, id) {
+        const input = media.srcObject?.getAudioTracks?.().find(t => t.readyState === 'live' && t.enabled);
         if (input) {
             // Only the clone belongs to this recording. The player retains the original.
             stream.addTrack(input.clone());
             return;
         }
-        if (typeof video.captureStream === 'function') {
-            const captured = video.captureStream();
-            const track = captured.getAudioTracks().find(t => t.readyState === 'live' && t.enabled);
-            captured.getTracks().filter(t => t !== track).forEach(t => t.stop());
-            if (track) {
-                stream.addTrack(track);
-                return;
+        if (typeof media.captureStream === 'function') {
+            let captured = null;
+            try { captured = media.captureStream(); } catch {}
+            if (captured) {
+                const track = captured.getAudioTracks().find(t => t.readyState === 'live' && t.enabled);
+                captured.getTracks().filter(t => t !== track).forEach(t => t.stop());
+                if (track) {
+                    stream.addTrack(track);
+                    return;
+                }
             }
         }
-        if (video.srcObject?.getAudioTracks || video.audioTracks?.length === 0) {
-            throw new Error('No audio track');
-        }
-
-        audioContext ??= new AudioContext();
-        if (audioContext.state !== 'running') {
-            await Promise.race([audioContext.resume(), new Promise(resolve => setTimeout(resolve, 2000))]);
-            if (audioContext.state !== 'running') throw new Error('Audio unavailable');
-        }
-        // Web Audio allows one media element source per player. Keep its speaker
-        // connection for playback and use a separate, short-lived recording branch.
-        let source = audioSources.get(video);
-        if (!source) {
-            source = audioContext.createMediaElementSource(video);
-            source.connect(audioContext.destination);
-            audioSources.set(video, source);
-        }
-        const output = audioContext.createMediaStreamDestination();
-        stream.addTrack(output.stream.getAudioTracks()[0]);
-        source.connect(output);
-        return () => source.disconnect(output);
+        // The page-world bridge owns the AudioContext so WebKit lets it run
+        // after a real player gesture instead of suspending an isolated world.
+        return addBridgeAudio(media, stream, id);
     }
 
-    async function start(id, includeAudio, target, backupAvailable = false) {
+    async function start(id, includeAudio, target) {
         if (current) return '录制正在进行中。';
         const video = playingVideo();
         if (!video) return '请先在直播间内播放视频，再开始录制。';
         if (Math.min(video.videoWidth, video.videoHeight) < target) return '请等待播放器切换到目标分辨率。';
         const audio = includeAudio ? audioElement(video) : null;
-        if (includeAudio && !backupAvailable && (audio.muted || audio.volume === 0)) return '请先打开直播声音，或关闭「录制原声」。';
+        if (includeAudio && !audio) return '请先打开直播声音，或选择「静音」。';
         if (!window.MediaRecorder?.isTypeSupported('video/mp4') ||
             !HTMLCanvasElement.prototype.captureStream) return '当前设备不支持视频录制。';
 
@@ -198,16 +235,12 @@
         try {
             paintFrame(context, video, quarterTurns);
             stream = canvas.captureStream(60);
-            if (audio && !audio.muted && audio.volume > 0) {
-                try {
-                    disconnectAudio = await addPlayerAudio(audio, stream);
-                } catch (error) {
-                    if (!backupAvailable) throw error;
-                }
+            if (audio) {
+                disconnectAudio = await addPlayerAudio(audio, stream, id);
             }
             if (cancelled || !video.isConnected || video.paused ||
                 sourceWidth !== video.videoWidth || sourceHeight !== video.videoHeight) {
-                throw new Error('Playback changed');
+                throw new Error('播放器画面已变化，请等播放稳定后重试。');
             }
             const options = {
                 mimeType: 'video/mp4',
@@ -219,6 +252,7 @@
             current = null;
             releaseTracks();
             if (error.name === 'SecurityError') return '播放器禁止读取此媒体。';
+            if (error.message) return error.message;
             if (includeAudio && stream && !stream.getAudioTracks().length) return '无法获取直播原声，可关闭「录制原声」后重试。';
             return '无法开始录制，请等画质稳定后重试。';
         }
@@ -311,8 +345,7 @@
         rotate,
         audioReady() {
             const video = playingVideo();
-            const audio = video && audioElement(video);
-            return !!audio && !audio.muted && audio.volume > 0;
+            return !!(video && audioElement(video));
         },
         dimensions() {
             const video = playingVideo();

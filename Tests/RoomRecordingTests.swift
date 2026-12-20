@@ -61,7 +61,7 @@ final class RoomRecordingTests: XCTestCase {
             return true;
             """, arguments: [:], in: nil, contentWorld: .page)
         try await Task.sleep(nanoseconds: 600_000_000)
-        recording.start(in: web, includeAudio: true, useAppAudio: false, target: 0)
+        recording.start(in: web, includeAudio: true, target: 0)
         for _ in 0..<50 where recording.phase == .starting {
             try await Task.sleep(nanoseconds: 100_000_000)
         }

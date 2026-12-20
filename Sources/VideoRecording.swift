@@ -115,7 +115,6 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     private var temporaryURL: URL?
     private var timeout: Task<Void, Never>?
     private var sessionID: String?
-    private var appSound: AppSoundCapture?
     private let world = WKContentWorld.defaultClient
 
     var label: String {
@@ -129,16 +128,22 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
 
     func install(on controller: WKUserContentController) {
         guard let script = Bundle.main.url(forResource: "Recorder", withExtension: "js"),
-              let source = try? String(contentsOf: script, encoding: .utf8) else {
+              let source = try? String(contentsOf: script, encoding: .utf8),
+              let bridge = Bundle.main.url(forResource: "AudioBridge", withExtension: "js"),
+              let bridgeSource = try? String(contentsOf: bridge, encoding: .utf8) else {
             message = "录制组件加载失败。"
             return
         }
         controller.addScriptMessageHandler(self, contentWorld: world, name: "videoRecording")
+        // Web Audio must live in the site's own world to share its user
+        // activation. The recording script stays isolated from the site.
+        controller.addUserScript(WKUserScript(source: bridgeSource, injectionTime: .atDocumentStart,
+                                               forMainFrameOnly: true, in: .page))
         controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
                                                forMainFrameOnly: true, in: world))
     }
 
-    func start(in webView: WKWebView, includeAudio: Bool, useAppAudio: Bool, target: Int) {
+    func start(in webView: WKWebView, includeAudio: Bool, target: Int) {
         guard phase == .idle else { return }
         let id = UUID().uuidString
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".mp4")
@@ -154,39 +159,8 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
         temporaryURL = file
         message = ""
         phase = .starting
-        guard includeAudio && useAppAudio else {
-            startVideo(in: webView, id: id, includeAudio: includeAudio, target: target)
-            return
-        }
-        Task {
-            do {
-                let ready = try await webView.evaluateJavaScript(
-                    "window.roomRecorder?.audioReady()", in: nil, contentWorld: world
-                )
-                guard sessionID == id, phase == .starting else { return }
-                guard ready as? Bool == true else {
-                    reset("请先播放视频并打开直播声音。")
-                    return
-                }
-                let capture = try AppSoundCapture(video: file)
-                try await capture.prepare()
-                guard sessionID == id, phase == .starting else {
-                    _ = await capture.finish()
-                    return
-                }
-                appSound = capture
-                startVideo(in: webView, id: id, includeAudio: true, target: target)
-            } catch {
-                guard sessionID == id, phase == .starting else { return }
-                message = "App 内录不可用，已切换到播放器原声。"
-                startVideo(in: webView, id: id, includeAudio: true, target: target)
-            }
-        }
-    }
-
-    private func startVideo(in webView: WKWebView, id: String, includeAudio: Bool, target: Int) {
-        let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio, "target": target, "backup": appSound != nil]
-        webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target, backup)", arguments: arguments,
+        let arguments: [String: Any] = ["id": id, "includeAudio": includeAudio, "target": target]
+        webView.callAsyncJavaScript("return await window.roomRecorder?.start(id, includeAudio, target)", arguments: arguments,
                                     in: nil, in: world) { [weak self] result in
             guard let self, self.sessionID == id, self.phase == .starting else { return }
             guard let reason = (try? result.get()) as? String else {
@@ -194,7 +168,6 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
                 return
             }
             if reason.isEmpty {
-                self.appSound?.begin()
                 self.phase = .recording
             } else {
                 self.reset(reason)
@@ -267,31 +240,11 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
 
     private func save() async {
         guard let file = temporaryURL else { return }
-        let capture = appSound
-        appSound = nil
-        let sound = await capture?.finish()
-        defer { withExtendedLifetime(capture) {} }
         do {
             try handle?.close()
             handle = nil
-            // Keep the synchronized player track if it carries sound. A silent
-            // ReplayKit track must never replace a working player recording.
-            var asset = AVURLAsset(url: file)
-            var signal = await ClipAudio.signal(in: asset)
-            var combined: URL?
-            defer {
-                if let combined { try? FileManager.default.removeItem(at: combined) }
-            }
-            if signal != .audible, let sound,
-               let result = try? await ClipAudio.combine(video: file, sound: sound) {
-                combined = result
-                let candidate = AVURLAsset(url: result)
-                let candidateSignal = await ClipAudio.signal(in: candidate)
-                if candidateSignal == .audible || (signal == .missing && candidateSignal != .missing) {
-                    asset = candidate
-                    signal = candidateSignal
-                }
-            }
+            let asset = AVURLAsset(url: file)
+            let signal = await ClipAudio.signal(in: asset)
             let tracks = try await asset.loadTracks(withMediaType: .video)
             let duration = try await asset.load(.duration)
             guard let video = tracks.first, duration.seconds > 0, try await asset.load(.isPlayable) else {
@@ -303,8 +256,8 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
             let directory = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let destination = directory.appendingPathComponent(file.lastPathComponent)
-            try FileManager.default.moveItem(at: asset.url, to: destination)
-            if asset.url == file { temporaryURL = nil }
+            try FileManager.default.moveItem(at: file, to: destination)
+            temporaryURL = nil
             reset("")
             preview = RecordedClip(url: destination, dimensions: "\(Int(size.width)) × \(Int(size.height))",
                                    audioStatus: audioStatus)
@@ -314,10 +267,6 @@ final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWi
     }
 
     private func reset(_ reason: String) {
-        if let capture = appSound {
-            appSound = nil
-            Task { _ = await capture.finish() }
-        }
         timeout?.cancel()
         timeout = nil
         try? handle?.close()

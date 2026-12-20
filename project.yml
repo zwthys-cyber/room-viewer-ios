@@ -33,6 +33,18 @@ targets:
         MARKETING_VERSION: "1.6"
         CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "5.0"
+    postBuildScripts:
+      - name: Fix simulator libswiftWebKit overlay
+        basedOnDependencyAnalysis: false
+        script: |
+          if [ "$PLATFORM_NAME" != "iphonesimulator" ]; then exit 0; fi
+          target="$BUILT_PRODUCTS_DIR/libswiftWebKit.dylib"
+          if [ -e "$target" ]; then exit 0; fi
+          source=$(find /Library/Developer/CoreSimulator -path '*/RuntimeRoot/System/Cryptexes/OS/usr/lib/swift/libswiftWebKit.dylib' 2>/dev/null | head -n 1)
+          if [ -z "$source" ]; then
+            source=$(find /Library/Developer/CoreSimulator -path '*/RuntimeRoot/usr/lib/swift/libswiftWebKit.dylib' 2>/dev/null | head -n 1)
+          fi
+          if [ -n "$source" ]; then ln -sf "$source" "$target"; fi
   RoomViewerTests:
     type: bundle.unit-test
     platform: iOS

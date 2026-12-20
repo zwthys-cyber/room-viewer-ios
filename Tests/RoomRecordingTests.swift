@@ -88,7 +88,7 @@ final class RoomRecordingTests: XCTestCase {
         XCTAssertEqual(clip.audioStatus, ClipAudio.Signal.audible.rawValue)
         let picture = try await AVURLAsset(url: clip.url).loadTracks(withMediaType: .video).first
         let frame = try await XCTUnwrap(picture).load(.naturalSize)
-        XCTAssertGreaterThan(frame.height, frame.width)
+        XCTAssertGreaterThan(frame.width, frame.height)
 
         let merged = try await ClipAudio.combine(video: clip.url, sound: clip.url)
         defer { try? FileManager.default.removeItem(at: merged) }

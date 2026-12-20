@@ -269,12 +269,15 @@
         const [w, h] = frameSize(video, quarterTurns);
         const sourceWidth = video.videoWidth;
         const sourceHeight = video.videoHeight;
-        // Keep portrait sources native. Fit landscape frames in a portrait canvas
-        // without cropping, bounded by the pixel dimensions of a 4K portrait encoder.
-        const width = Math.min(w, 2160);
-        const height = w > h ? width * 16 / 9 : h * width / w;
-        canvas.width = 2 * Math.ceil(width / 2);
-        canvas.height = 2 * Math.ceil(Math.min(height, 3840) / 2);
+        // Keep the source's displayed orientation and aspect ratio so landscape
+        // recordings stay landscape in Photos. Bound the frame by the pixel
+        // dimensions of a 4K encoder (2160 on the short side, 3840 on the long).
+        const longSide = Math.max(w, h);
+        const shortSide = Math.min(w, h);
+        const scale = Math.min(1, 3840 / longSide, 2160 / shortSide);
+        const even = value => Math.max(2, 2 * Math.round(value / 2));
+        canvas.width = even(w * scale);
+        canvas.height = even(h * scale);
         const context = canvas.getContext('2d', {alpha: false});
         let stream;
         let recorder;

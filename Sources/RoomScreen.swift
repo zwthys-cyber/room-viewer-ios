@@ -191,7 +191,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
             for _ in 0..<40 {
                 guard !Task.isCancelled else { return }
                 let result = try? await webView.evaluateJavaScript(
-                    Self.selectHighest, in: nil, in: .defaultClient
+                    Self.selectHighest, in: nil, contentWorld: .defaultClient
                 )
                 guard !Task.isCancelled else { return }
                 if let label = result as? String {

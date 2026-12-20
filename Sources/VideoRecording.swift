@@ -1,0 +1,195 @@
+import AVKit
+import SwiftUI
+import WebKit
+
+struct RecordedClip: Identifiable {
+    let url: URL
+    var id: URL { url }
+}
+
+struct ClipPreview: View {
+    let clip: RecordedClip
+    @Environment(\.dismiss) private var dismiss
+    @State private var player = AVPlayer()
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 20) {
+                VideoPlayer(player: player)
+                Text("已保存到「文件」中的 Room Viewer / Recordings")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                ShareLink(item: clip.url) {
+                    Label("分享或另存为", systemImage: "square.and.arrow.up")
+                }
+                .padding(.bottom)
+            }
+            .navigationTitle("录制预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                Button("完成") { dismiss() }
+            }
+            .onAppear {
+                player.replaceCurrentItem(with: AVPlayerItem(url: clip.url))
+                player.play()
+            }
+            .onDisappear { player.pause() }
+        }
+    }
+}
+
+@MainActor
+final class VideoRecording: NSObject, ObservableObject, WKScriptMessageHandlerWithReply {
+    enum Phase { case idle, starting, recording, stopping, saving }
+    @Published private(set) var phase = Phase.idle
+    @Published private(set) var message = ""
+    @Published var preview: RecordedClip?
+
+    private var handle: FileHandle?
+    private var temporaryURL: URL?
+    private var timeout: Task<Void, Never>?
+    private var sessionID: String?
+    private let world = WKContentWorld.defaultClient
+
+    var label: String {
+        switch phase {
+        case .idle: return "开始录制"
+        case .starting: return "准备中"
+        case .recording: return "停止录制"
+        case .stopping, .saving: return "保存中"
+        }
+    }
+
+    func install(on controller: WKUserContentController) {
+        guard let script = Bundle.main.url(forResource: "Recorder", withExtension: "js"),
+              let source = try? String(contentsOf: script, encoding: .utf8) else {
+            message = "录制组件加载失败。"
+            return
+        }
+        controller.addScriptMessageHandler(self, contentWorld: world, name: "videoRecording")
+        controller.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentEnd,
+                                               forMainFrameOnly: true, in: world))
+    }
+
+    func start(in webView: WKWebView) {
+        guard phase == .idle else { return }
+        let id = UUID().uuidString
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(id + ".mp4")
+        do {
+            try Data().write(to: file, options: .withoutOverwriting)
+            handle = try FileHandle(forWritingTo: file)
+        } catch {
+            try? FileManager.default.removeItem(at: file)
+            message = "无法创建录像，请检查手机存储空间。"
+            return
+        }
+        sessionID = id
+        temporaryURL = file
+        message = ""
+        phase = .starting
+        webView.callAsyncJavaScript("return window.roomRecorder?.start(id)", arguments: ["id": id],
+                                    in: nil, in: world) { [weak self] result in
+            guard let self, self.sessionID == id, self.phase == .starting else { return }
+            guard let reason = (try? result.get()) as? String else {
+                self.reset("当前页面不支持录制，请重新加载直播间。")
+                return
+            }
+            if reason.isEmpty {
+                self.phase = .recording
+            } else {
+                self.reset(reason)
+            }
+        }
+    }
+
+    func stop(in webView: WKWebView) {
+        guard let id = sessionID, phase == .recording || phase == .starting else { return }
+        phase = .stopping
+        timeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled, self?.sessionID == id, self?.phase == .stopping else { return }
+            self?.reset("录制结束超时，未生成完整视频。")
+        }
+        webView.callAsyncJavaScript("return window.roomRecorder?.stop(id)", arguments: ["id": id],
+                                    in: nil, in: world) { [weak self] result in
+            guard let self, self.sessionID == id, self.phase == .stopping else { return }
+            if (try? result.get()) as? Bool != true {
+                self.reset("播放器已关闭，未生成完整视频。")
+            }
+        }
+    }
+
+    func interrupted() {
+        if phase != .idle && phase != .saving { reset("页面已切换，录制中断。") }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage,
+                               replyHandler: @escaping (Any?, String?) -> Void) {
+        guard message.frameInfo.isMainFrame, let data = message.body as? [String: String],
+              let id = sessionID, data["id"] == id, phase != .saving, let handle else {
+            replyHandler(nil, "Inactive recording")
+            return
+        }
+        switch data["event"] {
+        case "chunk":
+            guard let encoded = data["data"], encoded.count <= 262144,
+                  let bytes = Data(base64Encoded: encoded) else {
+                reset("视频数据不完整。")
+                replyHandler(nil, "Invalid chunk")
+                return
+            }
+            do {
+                try handle.write(contentsOf: bytes)
+                replyHandler(true, nil)
+            } catch {
+                reset("录像写入失败，请检查手机存储空间。")
+                replyHandler(nil, "Write failed")
+            }
+        case "finished":
+            phase = .saving
+            timeout?.cancel()
+            replyHandler(true, nil)
+            Task { await save() }
+        default:
+            reset("播放器无法继续录制。")
+            replyHandler(true, nil)
+        }
+    }
+
+    private func save() async {
+        guard let file = temporaryURL else { return }
+        do {
+            try handle?.close()
+            handle = nil
+            let asset = AVURLAsset(url: file)
+            let tracks = try await asset.loadTracks(withMediaType: .video)
+            let duration = try await asset.load(.duration)
+            guard !tracks.isEmpty, duration.seconds > 0, try await asset.load(.isPlayable) else {
+                reset("视频过短或没有可播放的画面。")
+                return
+            }
+            let directory = URL.documentsDirectory.appendingPathComponent("Recordings", isDirectory: true)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let destination = directory.appendingPathComponent(file.lastPathComponent)
+            try FileManager.default.moveItem(at: file, to: destination)
+            temporaryURL = nil
+            reset("")
+            preview = RecordedClip(url: destination)
+        } catch {
+            reset("录像保存失败。\(error.localizedDescription)")
+        }
+    }
+
+    private func reset(_ reason: String) {
+        timeout?.cancel()
+        timeout = nil
+        try? handle?.close()
+        handle = nil
+        if let temporaryURL { try? FileManager.default.removeItem(at: temporaryURL) }
+        temporaryURL = nil
+        sessionID = nil
+        phase = .idle
+        message = reason
+    }
+}

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import WebKit
 
@@ -5,6 +6,7 @@ struct RoomScreen: View {
     let name: String
     let close: () -> Void
     @StateObject private var session = RoomSession()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(spacing: 0) {
@@ -25,6 +27,7 @@ struct RoomScreen: View {
                         .multilineTextAlignment(.center)
                         .padding(8)
                 }
+                RecordingControls(recording: session.recording, webView: session.webView, loading: session.loading)
                 HStack {
                     Button(session.selecting ? "取消选择" : "最高画质") {
                         session.toggleQualitySelection()
@@ -46,16 +49,49 @@ struct RoomScreen: View {
                 Button { session.stop(); close() } label: {
                     Label("返回", systemImage: "chevron.left")
                 }
+                .disabled(session.recording.phase != .idle)
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button { session.open(name) } label: {
                     Label("重新加载房间", systemImage: "arrow.clockwise")
                 }
+                .disabled(session.recording.phase != .idle)
             }
         }
         .onAppear {
             if session.webView.url == nil { session.open(name) }
         }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background { session.recording.stop(in: session.webView) }
+        }
+    }
+}
+
+private struct RecordingControls: View {
+    @ObservedObject var recording: VideoRecording
+    let webView: WKWebView
+    let loading: Bool
+
+    var body: some View {
+        if !recording.message.isEmpty {
+            Text(recording.message).font(.footnote).padding(.horizontal)
+        }
+        Button {
+            if recording.phase == .recording {
+                recording.stop(in: webView)
+            } else {
+                recording.start(in: webView)
+            }
+        } label: {
+            Label(recording.label, systemImage: recording.phase == .recording ? "stop.fill" : "record.circle")
+                .frame(maxWidth: .infinity, minHeight: 30)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(.red)
+        .padding(.horizontal)
+        .padding(.top, 6)
+        .disabled(recording.phase == .idle ? loading : recording.phase != .recording)
+        .sheet(item: $recording.preview) { ClipPreview(clip: $0) }
     }
 }
 
@@ -69,6 +105,8 @@ private struct RoomSurface: UIViewRepresentable {
 @MainActor
 private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegate {
     let webView: WKWebView
+    let recording = VideoRecording()
+    private var recordingUpdates: AnyCancellable?
     @Published var loading = true
     @Published var failure: String?
     @Published var notice = ""
@@ -79,8 +117,12 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
         let configuration = WKWebViewConfiguration()
         configuration.allowsInlineMediaPlayback = true
         configuration.preferences.isElementFullscreenEnabled = true
+        recording.install(on: configuration.userContentController)
         webView = WKWebView(frame: .zero, configuration: configuration)
         super.init()
+        recordingUpdates = recording.objectWillChange.sink { [weak self] in
+            self?.objectWillChange.send()
+        }
         webView.navigationDelegate = self
         webView.allowsBackForwardNavigationGestures = true
     }
@@ -100,6 +142,7 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        recording.interrupted()
         cancelSelection()
         loading = true
     }
@@ -118,12 +161,14 @@ private final class RoomSession: NSObject, ObservableObject, WKNavigationDelegat
 
     private func showFailure(_ error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled else { return }
+        recording.interrupted()
         cancelSelection()
         loading = false
         failure = error.localizedDescription
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        recording.interrupted()
         cancelSelection()
         failure = "播放器已停止，请重新加载。"
     }
